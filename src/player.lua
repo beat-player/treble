@@ -56,10 +56,22 @@ local STAGING_SECONDS = 0.25
 ---@field private isStopped boolean
 ---@field private isSuspended boolean # The device was let go while paused, for play() to reopen
 ---@field private lastDelay number # Device delay in frames, as the most recent update() read it
+---@field private lastPlayed number # Device timeline position heard as of the most recent update()
 ---@field private pausedFrames number? # Device timeline position when playback was paused
 ---@field private pendingSeek number? # A seek asked for before the next track is adopted
 local Player = {}
 Player.__index = Player
+
+---@param stream treble.OutputStream
+---@return boolean
+local function streamBroken(stream)
+	local check = stream.isBroken
+	if check == nil then
+		return false
+	end
+
+	return check(stream) == true
+end
 
 ---@param opts { stream: treble.Player.StreamFactory?, device: string?, stagingSeconds: number? }? # stream defaults to this platform's backend
 ---@return treble.Player
@@ -87,6 +99,7 @@ function Player.new(opts)
 	isStopped = false,
 	isSuspended = false,
 	lastDelay = 0,
+	lastPlayed = 0,
 	pausedFrames = nil,
 	pendingSeek = nil,
 	}, Player)
@@ -114,9 +127,12 @@ end
 
 --- The frame the device is playing now, in the timeline the tracks share.
 function Player:playedFrames()
-	local delay = self.stream ~= nil and self.stream:delay() or 0
+	local stream = self.stream
+	if stream ~= nil and not streamBroken(stream) then
+		return self.framesWritten - stream:delay()
+	end
 
-	return self.framesWritten - delay
+	return self.lastPlayed
 end
 
 --- The device delay in frames, taken from the stream during the most recent
@@ -265,6 +281,8 @@ function Player:openStream(source)
 	end
 
 	self.stream = stream
+	self.lastDelay = 0
+	self.lastPlayed = self.framesWritten
 
 	return true
 end
@@ -388,8 +406,33 @@ end
 --- One step of playback: pull, then push. Call it once per frame.
 function Player:update()
 	local stream = self.stream
-	self.lastDelay = stream ~= nil and stream:delay() or 0
-	self:releaseHeard(self.framesWritten - self.lastDelay)
+	if stream ~= nil and streamBroken(stream) then
+		self:recoverStream()
+		stream = self.stream
+	end
+
+	if stream ~= nil then
+		local delay = stream:delay()
+		if streamBroken(stream) then
+			-- The delay read noticed the failure; recover from the position recorded
+			-- before this update rather than from a zeroed delay.
+			self:recoverStream()
+			stream = self.stream
+			if stream ~= nil then
+				self.lastDelay = stream:delay()
+				self.lastPlayed = self.framesWritten - self.lastDelay
+				self:releaseHeard(self.lastPlayed)
+			else
+				self.lastDelay = 0
+			end
+		else
+			self.lastDelay = delay
+			self.lastPlayed = self.framesWritten - delay
+			self:releaseHeard(self.lastPlayed)
+		end
+	else
+		self.lastDelay = 0
+	end
 
 	if self.isStopped or self.isPaused then
 		return
@@ -424,14 +467,21 @@ function Player:update()
 	self:fill()
 	self:writeStaged(false)
 
+	if self.stream ~= nil and streamBroken(self.stream) then
+		self:recoverStream()
+	end
+
 	-- Nothing left anywhere: play the tail out and let the device go.
 	if self.playing == nil and self.decoding == nil and self.stagedFrames == 0 and #self.queue == 0 then
-		self.stream:drain()
+		if self.stream ~= nil then
+			self.stream:drain()
 
-		if self.stream:delay() == 0 then
-			self.stream:close()
-			self.stream = nil
-			self.lastDelay = 0
+			if self.stream:delay() == 0 then
+				self.stream:close()
+				self.stream = nil
+				self.lastDelay = 0
+				self.lastPlayed = self.framesWritten
+			end
 		end
 	end
 end
@@ -440,7 +490,20 @@ end
 --- what makes a one shot sound need no frame loop: treble.play returns once the
 --- audio is on its way, and the device plays it out on its own.
 function Player:pump()
+	local recoveries = 0
+
 	while true do
+		if self.stream ~= nil and streamBroken(self.stream) then
+			if recoveries >= 1 then
+				return
+			end
+			recoveries = recoveries + 1
+			self:recoverStream()
+			if self.stream == nil or self.isStopped or self.isPaused then
+				return
+			end
+		end
+
 		local active = self.decoding or self.playing
 
 		if active == nil or active.isDone then
@@ -474,12 +537,28 @@ function Player:pump()
 			end
 		end
 
+		local stream = self.stream
+		self.lastDelay = stream ~= nil and stream:delay() or 0
+		self.lastPlayed = self.framesWritten - self.lastDelay
 		self:fill()
 
 		while self.stagedFrames > 0 do
 			local before = self.stagedFrames
+			stream = self.stream
+			self.lastDelay = stream ~= nil and stream:delay() or 0
+			self.lastPlayed = self.framesWritten - self.lastDelay
 			self:writeStaged(true)
-			if self.stagedFrames == before then
+			if self.stream ~= nil and streamBroken(self.stream) then
+				if recoveries >= 1 then
+					return
+				end
+				recoveries = recoveries + 1
+				self:recoverStream()
+				if self.stream == nil or self.isStopped or self.isPaused then
+					return
+				end
+				self:fill()
+			elseif self.stagedFrames == before then
 				-- The device is not taking anything, so wait for the next pump
 				-- rather than spinning on it.
 				return
@@ -519,6 +598,7 @@ function Player:next()
 	self.stagedOffset = 0
 	self.stagedFrames = 0
 	self.lastDelay = 0
+	self.lastPlayed = 0
 	if self.isPaused then
 		-- Everything the device held was dropped, so a pause from here is at nought.
 		self.pausedFrames = 0
@@ -557,10 +637,25 @@ function Player:play()
 	end
 
 	if self.stream ~= nil then
-		-- The flags are not the authority on whether the device runs: always tell it
-		-- to play, or a stream corked elsewhere would never be heard from again.
-		self.stream:setPaused(false)
+		if streamBroken(self.stream) then
+			self:recoverStream()
+		end
+
+		if self.stream ~= nil then
+			-- The flags are not the authority on whether the device runs: always tell it
+			-- to play, or a stream corked elsewhere would never be heard from again.
+			self.stream:setPaused(false)
+
+			if streamBroken(self.stream) then
+				self:recoverStream()
+				if self.stream ~= nil then
+					self.stream:setPaused(false)
+				end
+			end
+		end
 	end
+
+	self.pausedFrames = nil
 
 	return self
 end
@@ -575,13 +670,115 @@ function Player:pause()
 		-- The device is still running here, so its delay says how much of what was
 		-- written has not been heard yet. suspend() resumes exactly from there.
 		if not wasPaused then
-			self.pausedFrames = self:playedFrames()
+			if streamBroken(stream) then
+				self.pausedFrames = self.lastPlayed
+			else
+				self.pausedFrames = self:playedFrames()
+			end
+			self.lastPlayed = self.pausedFrames
 		end
 
 		stream:setPaused(true)
+		if streamBroken(stream) then
+			self:recoverStream()
+		end
 	end
 
 	return self
+end
+
+--- Moves the source head and device timeline back to a position actually played,
+--- dropping what was staged or written beyond it.
+---@param played number # Device timeline position to resume at
+---@return boolean ok
+function Player:rewindTo(played)
+	local track = self.playing
+	if track == nil then
+		self.stagedOffset = 0
+		self.stagedFrames = 0
+		self.framesWritten = 0
+		self.lastPlayed = 0
+		return true
+	end
+
+	local heard = played - track.startFrame
+	if heard < 0 then
+		heard = 0
+	end
+
+	if lengthKnown(track) then
+		if heard > track.frames then
+			heard = track.frames
+		end
+	end
+
+	-- The frames the device had yet to play go away with it, so the source goes
+	-- back to where the device had got to before it is closed.
+	local frame = track.sourceStart + heard
+	---@type number
+	local remaining = 0
+	if lengthKnown(track) then
+		remaining = track.frames - heard
+	end
+
+	if not self:seekTo(frame, remaining, played) then
+		return false
+	end
+
+	self.lastPlayed = played
+
+	return true
+end
+
+--- Closes a broken device and opens a fresh one at the position the device had
+--- actually played to. A paused player keeps the device closed for play() to reopen.
+---@return boolean recovered
+function Player:recoverStream()
+	local stream = self.stream
+	if stream == nil then
+		return false
+	end
+
+	local played = self.lastPlayed
+	if not self.isPaused then
+		-- The broken handle's frozen read counter still says how much was heard
+		-- before it failed; fall back to the position recorded for the last update.
+		local delay = stream:delay()
+		local heard = self.framesWritten - delay
+		if heard >= self.lastPlayed and heard <= self.framesWritten then
+			played = heard
+		end
+	end
+	if played < 0 then
+		played = 0
+	end
+
+	self:releaseHeard(played)
+
+	stream:close()
+	self.stream = nil
+	self.lastDelay = 0
+
+	if not self:rewindTo(played) then
+		self.isSuspended = self.isPaused
+		return false
+	end
+
+	if self.isPaused then
+		self.isSuspended = true
+		return true
+	end
+
+	if self.isStopped then
+		return true
+	end
+
+	local active = self.playing or self.decoding
+	if active ~= nil and not active.isDone then
+		return self:openStream(active.source)
+	end
+
+	return true
 end
 
 --- Lets go of the audio device while playback is paused, so a paused player does not
@@ -599,31 +796,8 @@ function Player:suspend()
 	local played = self.pausedFrames or self:playedFrames()
 	self.pausedFrames = nil
 
-	local track = self.playing
-	if track ~= nil then
-		local heard = played - track.startFrame
-		if heard < 0 then
-			heard = 0
-		end
-
-		if lengthKnown(track) then
-			if heard > track.frames then
-				heard = track.frames
-			end
-		end
-
-		-- The frames the device had yet to play go away with the stream, so the
-		-- source goes back to where the device had got to before it is closed.
-		local frame = track.sourceStart + heard
-		---@type number
-		local remaining = 0
-		if lengthKnown(track) then
-			remaining = track.frames - heard
-		end
-
-		if not self:seekTo(frame, remaining, played) then
-			return self
-		end
+	if not self:rewindTo(played) then
+		return self
 	end
 
 	stream:close()
@@ -659,6 +833,7 @@ function Player:stop()
 	self.isStopped = true
 	self.isSuspended = false
 	self.lastDelay = 0
+	self.lastPlayed = 0
 	self.pausedFrames = nil
 	self.pendingSeek = nil
 
@@ -697,6 +872,7 @@ function Player:close()
 	self.isStopped = true
 	self.isSuspended = false
 	self.lastDelay = 0
+	self.lastPlayed = 0
 	self.pausedFrames = nil
 end
 
@@ -740,6 +916,7 @@ function Player:seekTo(frame, frames, base)
 	track.isDone = false
 
 	self.framesWritten = base
+	self.lastPlayed = base
 	self.stagedOffset = 0
 	self.stagedFrames = 0
 	if self.isPaused then

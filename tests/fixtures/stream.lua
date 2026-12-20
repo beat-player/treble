@@ -16,6 +16,9 @@ local Int16 = ffi.typeof("int16_t[?]")
 ---@field isPaused boolean
 ---@field isClosed boolean
 ---@field isBlocking boolean # Accepts any amount, like a blocking device
+---@field broken boolean # The handle can no longer be used
+---@field failWrite boolean # The next write fails as DISCONNECTED and breaks the stream
+---@field failResume boolean # The next resume fails as DISCONNECTED and breaks the stream
 local FakeStream = {}
 FakeStream.__index = FakeStream
 
@@ -23,6 +26,7 @@ FakeStream.__index = FakeStream
 ---@field capacity number? # Frames the device can hold before it is full
 ---@field total number? # Frames the stream will accept over its life
 ---@field isBlocking boolean?
+---@field broken boolean?
 
 ---@param sampleRate number
 ---@param channels number
@@ -46,6 +50,9 @@ function FakeStream.new(sampleRate, channels, opts)
 		isPaused = false,
 		isClosed = false,
 		isBlocking = opts.isBlocking or false,
+		broken = opts.broken or false,
+		failWrite = false,
+		failResume = false,
 	}, FakeStream)
 end
 
@@ -66,6 +73,14 @@ end
 ---@param samples ffi.cdata*
 ---@param frames number
 function FakeStream:write(samples, frames)
+	if self.broken then
+		return 0
+	end
+	if self.failWrite then
+		self.failWrite = false
+		self.broken = true
+		return 0
+	end
 	local room = self.isBlocking and frames or math.min(self:avail(), frames)
 	if room == 0 then
 		return 0
@@ -84,7 +99,16 @@ end
 
 ---@param isPaused boolean
 function FakeStream:setPaused(isPaused)
+	if not isPaused and self.failResume then
+		self.failResume = false
+		self.broken = true
+		return
+	end
 	self.isPaused = isPaused
+end
+
+function FakeStream:isBroken()
+	return self.broken
 end
 
 --- Plays out the tail, as a draining device would.

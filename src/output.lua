@@ -12,7 +12,8 @@
 ---@field delay fun(self: treble.OutputStream): number # Frames written but not heard yet
 ---@field setPaused fun(self: treble.OutputStream, isPaused: boolean)
 ---@field drain fun(self: treble.OutputStream) # Plays out what the device holds
----@field flush fun(self: treble.OutputStream) # Drops what the device still holds
+---@field flush fun(self: treble.OutputStream): boolean? # Drops what the device still holds; false when it could not
+---@field isBroken (fun(self: treble.OutputStream): boolean)? # True when the stream must be closed and reopened
 ---@field close fun(self: treble.OutputStream)
 
 --- The playback backend of the running platform.

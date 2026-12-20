@@ -745,6 +745,106 @@ test.it("resumes at a seek made while paused, not where it was paused", function
 	test.equal(stream.written[before], 4000, "the device hears the seek target")
 end)
 
+test.it("reopens a disconnected stream and resumes from the frame actually played", function()
+	local create, created = factory({ capacity = 1000, total = 40000 })
+	local player = Player.new({ stream = create, stagingSeconds = 0.5 })
+
+	player:enqueue(ramp({ frames = 8000 }))
+	player:play()
+	player:update()
+
+	local first = assert(created[1])
+	test.equal(first.writtenFrames, 1000, "the device filled and more is staged")
+
+	first:play(600)
+	test.equal(player:position(), 600 / 8000, "the device heard the first 600 frames")
+
+	first.failWrite = true
+	player:update()
+
+	test.equal(first:isBroken(), true, "the failed write broke the stream")
+	test.equal(first.isClosed, true, "the broken stream was closed")
+
+	local second = assert(created[2])
+	test.equal(#created, 2, "a fresh stream replaced it")
+	test.equal(second.sampleRate, 8000, "with the same rate")
+	test.equal(second.channels, 1, "and channel count")
+	test.equal(second.isClosed, false)
+	test.equal(player:position(), 600 / 8000, "the position is what the device had played")
+
+	player:update()
+	test.equal(second.written[0], 600, "playback resumes from the played frame, not the written count")
+end)
+
+test.it("recovers when a stream is found disconnected before the next write", function()
+	local create, created = factory({ capacity = 1000, total = 40000 })
+	local player = Player.new({ stream = create, stagingSeconds = 0.5 })
+
+	player:enqueue(ramp({ frames = 8000 }))
+	player:play()
+	player:update()
+
+	local first = assert(created[1])
+	first:play(500)
+	first.broken = true
+
+	player:update()
+
+	test.equal(first.isClosed, true, "the broken stream was closed")
+	local second = assert(created[2])
+	test.equal(#created, 2)
+	test.equal(second.written[0], 500, "the new stream restarts from the frame the device heard")
+end)
+
+test.it("reopens a stream whose resume fails at the paused position", function()
+	local create, created = factory({ capacity = 1000, total = 40000 })
+	local player = Player.new({ stream = create, stagingSeconds = 0.5 })
+
+	player:enqueue(ramp({ frames = 8000 }))
+	player:play()
+	player:update()
+
+	local first = assert(created[1])
+	first:play(400)
+	player:pause()
+
+	first.failResume = true
+	player:play()
+
+	test.equal(first.isClosed, true, "the stream whose resume failed was closed")
+	local second = assert(created[2])
+	test.equal(#created, 2, "a fresh stream was opened")
+	test.equal(second.isPaused, false, "and told to play")
+
+	player:update()
+	test.equal(second.written[0], 400, "it resumes from the paused frame")
+end)
+
+test.it("keeps a paused disconnected stream closed until play reopens it", function()
+	local create, created = factory({ capacity = 1000, total = 40000 })
+	local player = Player.new({ stream = create, stagingSeconds = 0.5 })
+
+	player:enqueue(ramp({ frames = 8000 }))
+	player:play()
+	player:update()
+
+	local first = assert(created[1])
+	first:play(300)
+	player:pause()
+	first.broken = true
+
+	player:update()
+	test.equal(first.isClosed, true, "the broken stream was released while paused")
+	test.equal(#created, 1, "no replacement is opened until playback resumes")
+
+	player:play()
+	local second = assert(created[2])
+	test.equal(#created, 2, "play opened a fresh stream")
+	test.equal(player:isPlaying(), true)
+	player:update()
+	test.equal(second.written[0], 300, "from the paused position")
+end)
+
 test.it("resumes at a seek made while suspended, not where it was paused", function()
 	local create, created = factory()
 	local player = Player.new({ stream = create })
