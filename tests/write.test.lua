@@ -156,6 +156,65 @@ end)
 
 ---@param path string
 ---@return string
+local function temporaryPath(path)
+	local dir, base = path:match("^(.*[/\\])([^/\\]+)$")
+	if dir == nil or base == nil then error("expected a path with a directory and name") end
+	local stem, ext = base:match("^(.+)(%.[^%.]+)$")
+	if stem == nil or ext == nil then error("expected an extension") end
+	return dir .. "." .. stem .. ".treble-write" .. ext
+end
+
+test.it("writes through a hidden temporary file with the same extension", function()
+	local path = copy("tone.opus")
+	local expected = temporaryPath(path)
+	local original = io.open
+	local opened = nil
+	io.open = function(name, mode)
+		if mode == "wb" then opened = name end
+		return original(name, mode)
+	end
+	local called, wrote, writeErr = pcall(audio.writeTags, path, { title = "Hidden temporary" })
+	io.open = original
+	assert(called, tostring(wrote))
+	assert(wrote, writeErr)
+	test.equal(opened, expected)
+	test.equal((audio.tags(path) or {}).title, "Hidden temporary")
+	os.remove(path)
+end)
+
+test.it("removes the temporary file when writing fails", function()
+	local path = copy("tone.opus")
+	local expected = temporaryPath(path)
+	local before = (audio.tags(path) or {}).title
+	local original = io.open
+	local created = false
+	io.open = function(name, mode)
+		if name == expected and mode == "wb" then
+			local handle = assert(original(name, mode))
+			created = true
+			return {
+				write = function()
+					handle:close()
+					return nil, "disk full"
+				end,
+				close = function() return true end
+			}
+		end
+		return original(name, mode)
+	end
+	local called, wrote, writeErr = pcall(audio.writeTags, path, { title = "Will fail" })
+	io.open = original
+	assert(called, tostring(wrote))
+	test.falsy(wrote)
+	test.equal(writeErr, "disk full")
+	test.equal(created, true)
+	test.equal(original(expected, "rb"), nil, "the temporary file is removed after a failed write")
+	test.equal((audio.tags(path) or {}).title, before)
+	os.remove(path)
+end)
+
+---@param path string
+---@return string
 local function read(path)
 	local file = assert(io.open(path, "rb"))
 	local data = assert(file:read("*a"))

@@ -54,6 +54,19 @@ local function writerFor(data)
 	return nil
 end
 
+--- The hidden file a rewrite is built in before replacing the original. Android's scoped storage
+--- only lets an app create a file in a shared media folder with that folder's media extension,
+--- and the leading dot keeps scanners from reading a half-written file.
+---@param path string
+---@return string
+local function temporaryPath(path)
+	local dir, base = path:match("^(.*[/\\])([^/\\]+)$")
+	if dir == nil then dir, base = "", path end
+	local stem, ext = base:match("^(.+)(%.[^%.]+)$")
+	if stem == nil or stem == "" then stem, ext = base, "" end
+	return dir .. "." .. stem .. ".treble-write" .. ext
+end
+
 --- Changes the tags of a file in place.
 ---@param path string
 ---@param changes treble.TagChanges
@@ -76,13 +89,17 @@ function write.tags(path, changes)
 	local written, err = require(module)(data, changes)
 	if written == nil then return nil, err end
 
-	local temporary = path .. ".treble-write"
+	local temporary = temporaryPath(path)
 	local out
 	out, err = io.open(temporary, "wb")
 	if out == nil then return nil, err end
 	local ok
 	ok, err = out:write(written)
-	out:close()
+	if ok then
+		ok, err = out:close()
+	else
+		out:close()
+	end
 	if not ok then
 		os.remove(temporary)
 		return nil, err
