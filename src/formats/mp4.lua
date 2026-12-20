@@ -702,6 +702,7 @@ local TEXT_ITEMS = {
 ---@field track number?
 ---@field trackCount number?
 ---@field disc number?
+---@field discCount number?
 ---@field picture treble.Tags.Picture?
 ---@field freeform { name: string, value: string }[]
 
@@ -787,6 +788,7 @@ local function parseTagItem(reader, item, fields, hasPicture, readPictures)
 	elseif item.kind == "disk" then
 		if #data.value >= 6 then
 			fields.disc = be16(data.value, 3)
+			fields.discCount = be16(data.value, 5)
 		end
 	elseif item.kind == "gnre" then
 		if #data.value >= 2 then

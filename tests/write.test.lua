@@ -1,5 +1,8 @@
 local test = require("lde-test")
 local audio = require("treble.audio")
+local Tags = require("treble.tags")
+local buffer = require("string.buffer")
+local vorbis = require("treble.write.vorbis")
 
 local FIXTURES = debug.getinfo(1, "S").source:sub(2):match("(.*[/\\])") .. "fixtures/"
 
@@ -83,4 +86,100 @@ test.it("refuses a field it does not know", function()
 	test.falsy(ok)
 	test.truthy(err:find("colour", 1, true))
 	os.remove(path)
+end)
+
+---@param path string
+---@return string
+local function read(path)
+	local file = assert(io.open(path, "rb"))
+	local data = assert(file:read("*a"))
+	file:close()
+	return data
+end
+
+---@param data string
+---@param name string
+---@return number
+local function countComment(data, name)
+	local _, count = data:gsub(name .. "=", "")
+	return count
+end
+
+for _, name in ipairs({ "tagged.opus", "tagged.flac" }) do
+	test.it("reads and rewrites track totals written before the number in " .. name, function()
+		local path = copy(name)
+
+		-- Removing the number and setting a total leaves the total alone; adding the number
+		-- after it puts TRACKTOTAL before TRACKNUMBER, the order a tagger updating in place makes.
+		assert(audio.writeTags(path, { track = false, trackCount = 10 }))
+		assert(audio.writeTags(path, { track = 3 }))
+
+		local tags = assert(audio.tags(path))
+		test.equal(tags.track, 3)
+		test.equal(tags.trackCount, 10)
+
+		assert(audio.writeTags(path, { trackCount = 12 }))
+		tags = assert(audio.tags(path))
+		test.equal(tags.trackCount, 12)
+		test.equal(tags.track, 3)
+		test.equal(countComment(read(path), "TRACKTOTAL") + countComment(read(path), "TOTALTRACKS"), 1)
+
+		-- The same for disc totals, including replacing the old field in place.
+		assert(audio.writeTags(path, { disc = false, discCount = 4 }))
+		assert(audio.writeTags(path, { disc = 1 }))
+		tags = assert(audio.tags(path))
+		test.equal(tags.disc, 1)
+		test.equal(tags.discCount, 4)
+
+		assert(audio.writeTags(path, { discCount = 2 }))
+		tags = assert(audio.tags(path))
+		test.equal(tags.discCount, 2)
+		test.equal(tags.disc, 1)
+		test.equal(countComment(read(path), "DISCTOTAL") + countComment(read(path), "TOTALDISCS"), 1)
+
+		os.remove(path)
+	end)
+end
+
+test.it("rewrites a slash total when the total changes or is removed", function()
+	local out = buffer.new()
+	vorbis.put(out, {
+		vendor = "test",
+		list = { "TRACKNUMBER=3/10", "DISCNUMBER=1/4", "TOTALTRACKS=9" },
+		rest = "",
+	})
+	local packed = assert(vorbis.rewrite(out:tostring(), 1, { trackCount = 12, discCount = 2 }))
+	local parsed = assert(vorbis.parse(packed, 1))
+	local tags = Tags.fromVorbisComments(parsed.list, "test")
+
+	test.equal(tags.track, 3)
+	test.equal(tags.trackCount, 12)
+	test.equal(tags.disc, 1)
+	test.equal(tags.discCount, 2)
+	test.equal(#parsed.list, 4, "the old total comment is replaced, not kept beside the number")
+	local totals = 0
+	for _, comment in ipairs(parsed.list) do
+		test.falsy(comment:find("/", 1, true), "no stale slash total is left behind")
+		if comment:lower():find("total", 1, true) then totals = totals + 1 end
+	end
+	test.equal(totals, 2, "one track total and one disc total are written")
+
+	local clearedOut = buffer.new()
+	vorbis.put(clearedOut, {
+		vendor = "test",
+		list = { "TRACKNUMBER=3/10", "DISCNUMBER=1/4" },
+		rest = "",
+	})
+	local cleared = assert(vorbis.parse(assert(vorbis.rewrite(clearedOut:tostring(), 1, {
+		trackCount = false,
+		discCount = false,
+	})), 1))
+	local clearedTags = Tags.fromVorbisComments(cleared.list, "test")
+	test.equal(clearedTags.track, 3)
+	test.equal(clearedTags.trackCount, nil)
+	test.equal(clearedTags.disc, 1)
+	test.equal(clearedTags.discCount, nil)
+	for _, comment in ipairs(cleared.list) do
+		test.falsy(comment:find("/", 1, true), "removing the total drops the slash total too")
+	end
 end)

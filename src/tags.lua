@@ -14,6 +14,7 @@ local utf8 = require("utf8")
 ---@field track number?
 ---@field trackCount number?
 ---@field disc number?
+---@field discCount number?
 ---@field date string?
 ---@field genre string?
 ---@field comment string?
@@ -153,9 +154,13 @@ local function applyFrame(tags, frame, raw)
 	elseif frame == "TPE2" or frame == "TP2" then
 		tags.albumArtist = trim(text)
 	elseif frame == "TRCK" or frame == "TRK" then
-		tags.track, tags.trackCount = parseNumber(trim(text))
+		local track, total = parseNumber(trim(text))
+		tags.track = track
+		if total ~= nil then tags.trackCount = total end
 	elseif frame == "TPOS" or frame == "TPA" then
-		tags.disc = parseNumber(trim(text))
+		local disc, total = parseNumber(trim(text))
+		tags.disc = disc
+		if total ~= nil then tags.discCount = total end
 	elseif frame == "TDRC" or frame == "TYER" or frame == "TYE" then
 		tags.date = trim(text)
 	elseif frame == "TCON" or frame == "TCO" then
@@ -471,11 +476,18 @@ local function applyComment(tags, key, value)
 	elseif key == "ALBUMARTIST" or key == "ALBUM ARTIST" then
 		tags.albumArtist = value
 	elseif key == "TRACKNUMBER" then
-		tags.track, tags.trackCount = parseNumber(value)
+		-- A bare number says nothing about the total, so it must not clear one another comment set.
+		local track, total = parseNumber(value)
+		tags.track = track
+		if total ~= nil then tags.trackCount = total end
 	elseif key == "TRACKTOTAL" or key == "TOTALTRACKS" then
 		tags.trackCount = tonumber(value) or tags.trackCount
 	elseif key == "DISCNUMBER" then
-		tags.disc = parseNumber(value)
+		local disc, total = parseNumber(value)
+		tags.disc = disc
+		if total ~= nil then tags.discCount = total end
+	elseif key == "DISCTOTAL" or key == "TOTALDISCS" then
+		tags.discCount = tonumber(value) or tags.discCount
 	elseif key == "DATE" or key == "YEAR" then
 		tags.date = value
 	elseif key == "GENRE" then
@@ -498,14 +510,27 @@ end
 function Tags.fromVorbisComments(comments, vendor)
 	---@type treble.Tags
 	local tags = { vendor = vendor }
+	local explicitTrack, explicitDisc = nil, nil
 
 	for _, comment in ipairs(comments) do
 		local key, value = comment:match("^([^=]+)=(.*)$")
 
 		if key ~= nil then
-			applyComment(tags, key:upper(), value)
+			key = key:upper()
+			applyComment(tags, key, value)
+
+			-- A standalone total is what taggers that do not rewrite slash totals update in
+			-- place, so it wins over a stale "n/old" value no matter which comment came first.
+			if key == "TRACKTOTAL" or key == "TOTALTRACKS" then
+				explicitTrack = tonumber(value) or explicitTrack
+			elseif key == "DISCTOTAL" or key == "TOTALDISCS" then
+				explicitDisc = tonumber(value) or explicitDisc
+			end
 		end
 	end
+
+	if explicitTrack ~= nil then tags.trackCount = explicitTrack end
+	if explicitDisc ~= nil then tags.discCount = explicitDisc end
 
 	return tags
 end
@@ -523,6 +548,7 @@ end
 ---@field track number?
 ---@field trackCount number?
 ---@field disc number?
+---@field discCount number?
 ---@field picture treble.Tags.Picture?
 ---@field freeform { name: string, value: string }[]
 
@@ -556,6 +582,8 @@ local function applyFreeform(tags, key, value)
 		if tags.trackCount == nil then applyComment(tags, key, value) end
 	elseif key == "DISCNUMBER" then
 		if tags.disc == nil then applyComment(tags, key, value) end
+	elseif key == "DISCTOTAL" or key == "TOTALDISCS" then
+		if tags.discCount == nil then applyComment(tags, key, value) end
 	end
 end
 
@@ -575,6 +603,7 @@ function Tags.fromItunes(fields)
 	tags.track = fields.track
 	tags.trackCount = fields.trackCount
 	tags.disc = fields.disc
+	tags.discCount = fields.discCount
 	tags.picture = fields.picture
 
 	if fields.genre ~= nil then

@@ -11,6 +11,7 @@
 ---@field track number|false|nil
 ---@field trackCount number|false|nil
 ---@field disc number|false|nil
+---@field discCount number|false|nil
 ---@field date string|false|nil
 ---@field genre string|false|nil
 ---@field comment string|false|nil
@@ -25,6 +26,7 @@ local KINDS = {
 	track = "number",
 	trackCount = "number",
 	disc = "number",
+	discCount = "number",
 	date = "string",
 	genre = "string",
 	comment = "string"

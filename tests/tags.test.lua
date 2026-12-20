@@ -244,3 +244,79 @@ test.it("undoes v2.3 unsynchronisation before walking the frames", function()
 	test.equal(tags.title, "AB\195\191")
 end)
 
+test.it("reads track and disc totals before their numbers", function()
+	local tags = Tags.fromVorbisComments({
+		"TRACKTOTAL=10",
+		"TRACKNUMBER=3",
+		"DISCTOTAL=4",
+		"DISCNUMBER=1",
+	})
+
+	test.equal(tags.track, 3)
+	test.equal(tags.trackCount, 10)
+	test.equal(tags.disc, 1)
+	test.equal(tags.discCount, 4)
+
+	local aliases = Tags.fromVorbisComments({
+		"TOTALTRACKS=10",
+		"TRACKNUMBER=3",
+		"TOTALDISCS=4",
+		"DISCNUMBER=1",
+	})
+
+	test.equal(aliases.trackCount, 10)
+	test.equal(aliases.discCount, 4)
+end)
+
+test.it("reads slash totals from vorbis, ID3 and iTunes comments", function()
+	local vorbis = Tags.fromVorbisComments({ "TRACKNUMBER=3/10", "DISCNUMBER=1/4" })
+	test.equal(vorbis.track, 3)
+	test.equal(vorbis.trackCount, 10)
+	test.equal(vorbis.disc, 1)
+	test.equal(vorbis.discCount, 4)
+
+	local id3 = Tags.fromId3v2(id3v2(4, 0, {
+		frame(4, "TRCK", "\3" .. "3/10"),
+		frame(4, "TPOS", "\3" .. "1/4"),
+	}))
+	test.equal(id3.track, 3)
+	test.equal(id3.trackCount, 10)
+	test.equal(id3.disc, 1)
+	test.equal(id3.discCount, 4)
+
+	local itunes = Tags.fromItunes({
+		freeform = {
+			{ name = "TRACKTOTAL", value = "10" },
+			{ name = "TRACKNUMBER", value = "3" },
+			{ name = "DISCTOTAL", value = "4" },
+			{ name = "DISCNUMBER", value = "1" },
+		},
+	})
+	test.equal(itunes.track, 3)
+	test.equal(itunes.trackCount, 10)
+	test.equal(itunes.disc, 1)
+	test.equal(itunes.discCount, 4)
+end)
+
+test.it("prefers a standalone total to a slash total in either order", function()
+	local before = Tags.fromVorbisComments({
+		"TRACKTOTAL=12",
+		"TRACKNUMBER=3/10",
+		"DISCTOTAL=5",
+		"DISCNUMBER=1/4",
+	})
+	local after = Tags.fromVorbisComments({
+		"TRACKNUMBER=3/10",
+		"TRACKTOTAL=12",
+		"DISCNUMBER=1/4",
+		"DISCTOTAL=5",
+	})
+
+	for _, tags in ipairs({ before, after }) do
+		test.equal(tags.track, 3)
+		test.equal(tags.trackCount, 12)
+		test.equal(tags.disc, 1)
+		test.equal(tags.discCount, 5)
+	end
+end)
+

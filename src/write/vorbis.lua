@@ -7,7 +7,7 @@ local buffer = require("string.buffer")
 local vorbis = {}
 
 -- New fields are added in this order, so the same change always writes the same file.
-local ORDER = { "title", "artist", "album", "albumArtist", "track", "trackCount", "disc", "date", "genre", "comment" }
+local ORDER = { "title", "artist", "album", "albumArtist", "track", "trackCount", "disc", "discCount", "date", "genre", "comment" }
 
 -- The keys each field is read from (see Tags.fromVorbisComments). Writing a field removes all of
 -- them and writes the first.
@@ -20,6 +20,7 @@ local KEYS = {
 	track = { "TRACKNUMBER" },
 	trackCount = { "TRACKTOTAL", "TOTALTRACKS" },
 	disc = { "DISCNUMBER" },
+	discCount = { "DISCTOTAL", "TOTALDISCS" },
 	date = { "DATE", "YEAR" },
 	genre = { "GENRE" },
 	comment = { "COMMENT", "DESCRIPTION" }
@@ -82,8 +83,11 @@ local function textOf(value)
 	return value
 end
 
---- The value a changed field is written as, or nil when it is removed. A track number keeps the
---- total its comment carried after a slash unless the total is changed as well.
+-- The total field a number keeps in a slash.
+local COUNT_OF = { track = "trackCount", disc = "discCount" }
+
+-- The value a changed field is written as, or nil when it is removed. A track or disc number keeps
+-- the total its comment carried after a slash unless the total is changed as well.
 ---@param field string
 ---@param changes treble.TagChanges
 ---@param old string? # The field's first comment value before the change
@@ -91,11 +95,20 @@ end
 local function valueOf(field, changes, old)
 	local value = changes[field]
 	if value == false then return nil end
-	if field == "track" and changes.trackCount == nil and old ~= nil then
+	local countField = COUNT_OF[field]
+	if countField ~= nil and changes[countField] == nil and old ~= nil then
 		local total = old:match("/%s*(%d+)%s*$")
 		if total ~= nil then return textOf(value) .. "/" .. total end
 	end
 	return textOf(value)
+end
+
+--- Removes the slash total from an unchanged number comment when a total field is being rewritten.
+--- Leaving it would keep an old total alongside the new comment.
+---@param value string
+---@return string
+local function withoutTotal(value)
+	return (value:gsub("/%s*%d+%s*$", ""))
 end
 
 --- The list with the changes applied. New fields go before the first picture: a picture is a
@@ -114,6 +127,12 @@ function vorbis.apply(list, changes)
 		local key = equals ~= nil and string.upper(string.sub(comment, 1, equals - 1)) or nil
 		local field = key ~= nil and FIELD_OF[key] or nil
 		if field == nil or changes[field] == nil then
+			local staleTotal = (field == "track" and changes.trackCount ~= nil)
+				or (field == "disc" and changes.discCount ~= nil)
+			if staleTotal then
+				local prefix = comment:match("^[^=]*=")
+				if prefix ~= nil then comment = prefix .. withoutTotal(comment:sub(#prefix + 1)) end
+			end
 			if key == "METADATA_BLOCK_PICTURE" and pictureAt == nil then pictureAt = #out + 1 end
 			out[#out + 1] = comment
 		elseif not written[field] then

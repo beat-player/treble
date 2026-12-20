@@ -253,7 +253,7 @@ end
 -- FLAC
 -- ────────────────────────────────────────────────────────────────
 
-local TEXT_FIELDS = { "title", "artist", "album", "albumArtist", "track", "trackCount", "disc",
+local TEXT_FIELDS = { "title", "artist", "album", "albumArtist", "track", "trackCount", "disc", "discCount",
 	"date", "genre" }
 
 --- A vendor alone is not a tag a library can use. What a scan wants is nothing when nothing was

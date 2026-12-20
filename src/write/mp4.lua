@@ -17,7 +17,7 @@ local TEXT_ITEMS = {
 	comment = "\169cmt",
 }
 
--- The item each field belongs to. Track and track count share one item, as do a disc's total.
+-- The item each field belongs to. Track and track count share one item, as do disc and disc count.
 ---@type table<string, string>
 local ITEM_OF = {
 	title = TEXT_ITEMS.title,
@@ -30,10 +30,11 @@ local ITEM_OF = {
 	track = "trkn",
 	trackCount = "trkn",
 	disc = "disk",
+	discCount = "disk",
 }
 
 -- New items are added in this order, so the same change always writes the same file.
-local ORDER = { "title", "artist", "album", "albumArtist", "track", "trackCount", "disc", "date", "genre", "comment" }
+local ORDER = { "title", "artist", "album", "albumArtist", "track", "trackCount", "disc", "discCount", "date", "genre", "comment" }
 
 -- The handler a meta box needs before its item list. It says the list holds movie directory tags.
 local HDLR = "\0\0\0\33" .. "hdlr" .. "\0\0\0\0" .. "\0\0\0\0" .. "mdir" .. "appl" .. string.rep("\0", 9)
@@ -253,22 +254,43 @@ local function trknPayload(item, changes)
 	return "\0\0" .. u16(track) .. u16(total) .. "\0\0"
 end
 
---- The disk payload. A disc's total is not a treble field, so an existing one is kept.
+--- The disk payload with the changed disc and total merged into what the item already held.
 ---@param item treble.write.mp4.Box?
----@param disc number
+---@param changes treble.TagChanges
 ---@return string? payload
 ---@return string? err
-local function diskPayload(item, disc)
-	local err = checkNumber(disc, "disc")
-	if err ~= nil then return nil, err end
-
+local function diskPayload(item, changes)
 	local payload = item ~= nil and itemPayload(item) or nil
 
-	if payload ~= nil then
-		return payload:sub(1, 2) .. u16(disc) .. payload:sub(5)
+	local disc
+	if changes.disc ~= nil then
+		disc = changes.disc
+	else
+		disc = payload ~= nil and be16(payload, 3) or nil
 	end
 
-	return "\0\0" .. u16(disc) .. "\0\0"
+	local total
+	if changes.discCount ~= nil then
+		total = changes.discCount ~= false and changes.discCount or 0
+	else
+		total = payload ~= nil and be16(payload, 5) or nil
+	end
+
+	disc = disc or 0
+	total = total or 0
+
+	---@cast disc number
+	---@cast total number
+
+	local err = checkNumber(disc, "disc") or checkNumber(total, "disc count")
+	if err ~= nil then return nil, err end
+
+	if payload ~= nil then
+		-- Keep the two leading bytes and whatever followed the total, as another writer left them.
+		return payload:sub(1, 2) .. u16(disc) .. u16(total) .. payload:sub(7)
+	end
+
+	return "\0\0" .. u16(disc) .. u16(total) .. "\0\0"
 end
 
 ---@class treble.write.mp4.Plan
@@ -307,10 +329,11 @@ end
 ---@return string?
 ---@return string? err
 local function writeDisk(item, changes)
-	local disc = changes.disc
-	if disc == nil or disc == false then return nil end
+	-- Removing the disc number removes the whole item, as there is nowhere to put a total alone.
+	if changes.disc == false then return nil end
+	if item == nil and changes.disc == nil and changes.discCount == false then return nil end
 
-	local payload, err = diskPayload(item, disc)
+	local payload, err = diskPayload(item, changes)
 	if payload == nil then return nil, err end
 
 	if item ~= nil then return rewriteItem(item, 0, payload) end
@@ -357,7 +380,7 @@ local function plansFor(changes)
 		plans["trkn"] = { write = write }
 	end
 
-	if changes.disc ~= nil then
+	if changes.disc ~= nil or changes.discCount ~= nil then
 		---@type fun(item: treble.write.mp4.Box?): string?, string?
 		local write = function(item) return writeDisk(item, changes) end
 		plans["disk"] = { write = write }

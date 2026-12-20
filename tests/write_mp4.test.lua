@@ -125,7 +125,7 @@ test.it("rewrites the tags of an m4a whose moov comes before its audio", functio
 	test.equal("2025-03-04", tags.date)
 	test.equal(7, tags.track)
 	test.equal(12, tags.trackCount, "changing the track number keeps the total")
-	test.equal(2, tags.disc, "the disc number changes and its total is not a field")
+	test.equal(2, tags.disc, "the disc number changes")
 	test.equal("Written Genre", tags.genre)
 	test.equal("Written Comment", tags.comment)
 	test.equal("M4A Album", tags.album, "a field the change did not name is kept")

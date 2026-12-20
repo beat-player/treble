@@ -248,17 +248,41 @@ end
 ---@param changes treble.TagChanges
 ---@return treble.write.id3.Frame[]
 local function applyDisc(frames, changes)
-	local disc = changes.disc
-	if disc == nil then return frames end
-	if disc == false then return replaceFrame(frames, "TPOS", nil) end
+	if changes.disc == nil and changes.discCount == nil then return frames end
 
-	local existing = firstFrame(frames, "TPOS")
-	local _, total = nil, nil
-	if existing ~= nil then
-		_, total = parseNumber(frameText(existing.body))
+	-- Removing the disc number removes the frame, as there is nothing useful left without it.
+	if changes.disc == false then
+		return replaceFrame(frames, "TPOS", nil)
 	end
 
-	local text = numberText(disc) .. (total ~= nil and "/" .. numberText(total) or "")
+	local existing = firstFrame(frames, "TPOS")
+	local current, total = nil, nil
+	if existing ~= nil then
+		current, total = parseNumber(frameText(existing.body))
+	end
+
+	local disc = changes.disc
+	if disc == nil then disc = current end
+
+	local count
+	if changes.discCount == nil then
+		count = total
+	elseif changes.discCount == false then
+		count = nil
+	else
+		count = changes.discCount
+	end
+
+	if disc == nil and count == nil then
+		return replaceFrame(frames, "TPOS", nil)
+	end
+
+	local text
+	if count ~= nil then
+		text = numberText(disc or 0) .. "/" .. numberText(count)
+	else
+		text = numberText(disc or 0)
+	end
 
 	return replaceFrame(frames, "TPOS", textBody(text), true)
 end
