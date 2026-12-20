@@ -15,6 +15,7 @@
 ---@field date string|false|nil
 ---@field genre string|false|nil
 ---@field comment string|false|nil
+---@field cover string|false|nil # Path of a JPEG or PNG file to embed as the front cover
 
 local write = {}
 
@@ -29,7 +30,8 @@ local KINDS = {
 	discCount = "number",
 	date = "string",
 	genre = "string",
-	comment = "string"
+	comment = "string",
+	cover = "string"
 }
 
 ---@param data string

@@ -80,6 +80,72 @@ for _, name in ipairs({ "tagged.opus", "tone.opus", "tagged.flac", "tone.flac" }
 	end)
 end
 
+---@param name string
+---@return string
+local function fixture(name)
+	local file = assert(io.open(FIXTURES .. name, "rb"))
+	local data = assert(file:read("*a"))
+	file:close()
+	return data
+end
+
+---@param data string
+---@return string
+local function tempImage(data)
+	local path = os.tmpname() .. "-cover"
+	local out = assert(io.open(path, "wb"))
+	out:write(data)
+	out:close()
+	return path
+end
+
+for _, name in ipairs({ "tagged.opus", "tagged.flac", "tagged.mp3", "tagged.m4a" }) do
+	test.it("writes and reads back a front cover in " .. name, function()
+		local path = copy(name)
+		local png = fixture("cover.png")
+		local pngPath = tempImage(png)
+		local before = assert(audio.inspect(path))
+		assert(audio.writeTags(path, { cover = pngPath }))
+		local tags = assert(audio.tags(path))
+		local picture = assert(tags.picture)
+		test.equal(picture.mime, "image/png")
+		test.equal(picture.data, png)
+		test.equal(assert(audio.inspect(path)).fingerprint, before.fingerprint, "the audio is untouched")
+
+		local jpeg = "\255\216\255\224\0\16JFIF\0" .. string.rep("jpeg", 32)
+		local jpegPath = tempImage(jpeg)
+		assert(audio.writeTags(path, { cover = jpegPath }))
+		tags = assert(audio.tags(path))
+		picture = assert(tags.picture)
+		test.equal(picture.mime, "image/jpeg")
+		test.equal(picture.data, jpeg)
+		test.equal(assert(audio.inspect(path)).fingerprint, before.fingerprint)
+
+		os.remove(pngPath)
+		os.remove(jpegPath)
+		os.remove(path)
+	end)
+end
+
+test.it("rejects a cover that is not JPEG or PNG", function()
+	local path = copy("tagged.opus")
+	local bad = tempImage("GIF89a not a cover")
+	local ok, err = audio.writeTags(path, { cover = bad })
+	test.falsy(ok)
+	test.includes(err or "", "JPEG or PNG")
+	local tags = assert(audio.tags(path))
+	test.truthy(tags.picture, "the existing cover is left alone")
+	os.remove(bad)
+	os.remove(path)
+end)
+
+test.it("removes a front cover with false", function()
+	local path = copy("tagged.opus")
+	assert(audio.writeTags(path, { cover = false }))
+	test.equal((audio.tags(path) or {}).picture, nil)
+	os.remove(path)
+end)
+
 test.it("refuses a field it does not know", function()
 	local path = copy("tone.opus")
 	local ok, err = audio.writeTags(path, { colour = "red" } --[[@as any]])

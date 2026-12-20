@@ -3,6 +3,7 @@
 -- a changed field takes the place of the first comment it replaces, and a field the list did not
 -- have goes at the end.
 local buffer = require("string.buffer")
+local cover = require("treble.write.cover")
 
 local vorbis = {}
 
@@ -116,17 +117,37 @@ end
 --- before it.
 ---@param list string[]
 ---@param changes treble.TagChanges
----@return string[]
+---@return string[]? list
+---@return string? err
 function vorbis.apply(list, changes)
+	local picture = nil
+	if changes.cover ~= nil and changes.cover ~= false then
+		local loaded, err = cover.read(changes.cover)
+		if loaded == nil then return nil, err end
+		picture = loaded
+	end
+	local coverComment = picture ~= nil and cover.comment(picture) or nil
+
 	local out = {}
 	---@type table<string, boolean>
 	local written = {}
 	local pictureAt = nil
+	local coverPlaced = false
 	for _, comment in ipairs(list) do
 		local equals = string.find(comment, "=", 1, true)
 		local key = equals ~= nil and string.upper(string.sub(comment, 1, equals - 1)) or nil
+		local value = equals ~= nil and string.sub(comment, equals + 1) or nil
 		local field = key ~= nil and FIELD_OF[key] or nil
-		if field == nil or changes[field] == nil then
+		if key == "METADATA_BLOCK_PICTURE" and changes.cover ~= nil and value ~= nil
+			and cover.commentType(value) == 3
+		then
+			-- Only the front cover is replaced; a back cover or a booklet picture is kept.
+			if coverComment ~= nil and not coverPlaced then
+				if pictureAt == nil then pictureAt = #out + 1 end
+				out[#out + 1] = coverComment
+				coverPlaced = true
+			end
+		elseif field == nil or changes[field] == nil then
 			local staleTotal = (field == "track" and changes.trackCount ~= nil)
 				or (field == "disc" and changes.discCount ~= nil)
 			if staleTotal then
@@ -137,8 +158,8 @@ function vorbis.apply(list, changes)
 			out[#out + 1] = comment
 		elseif not written[field] then
 			written[field] = true
-			local value = valueOf(field, changes, string.sub(comment, equals + 1))
-			if value ~= nil then out[#out + 1] = KEYS[field][1] .. "=" .. value end
+			local changed = valueOf(field, changes, value)
+			if changed ~= nil then out[#out + 1] = KEYS[field][1] .. "=" .. changed end
 		end
 	end
 	for _, field in ipairs(ORDER) do
@@ -150,6 +171,13 @@ function vorbis.apply(list, changes)
 			else
 				out[#out + 1] = comment
 			end
+		end
+	end
+	if coverComment ~= nil and not coverPlaced then
+		if pictureAt ~= nil then
+			table.insert(out, pictureAt, coverComment)
+		else
+			out[#out + 1] = coverComment
 		end
 	end
 	return out
@@ -178,7 +206,10 @@ end
 function vorbis.rewrite(data, at, changes)
 	local comments, err = vorbis.parse(data, at)
 	if comments == nil then return nil, err end
-	comments.list = vorbis.apply(comments.list, changes)
+	local list
+	list, err = vorbis.apply(comments.list, changes)
+	if list == nil then return nil, err end
+	comments.list = list
 	local out = buffer.new()
 	vorbis.put(out, comments)
 	return out:tostring()

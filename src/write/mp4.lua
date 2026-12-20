@@ -2,6 +2,7 @@
 -- and a change touches only the items it names: every other box, and every audio byte, is copied
 -- through untouched.
 local buffer = require("string.buffer")
+local cover = require("treble.write.cover")
 
 -- Two to the thirty-second, the step between the halves of a 64 bit integer.
 local TWO32 = 4294967296
@@ -31,10 +32,11 @@ local ITEM_OF = {
 	trackCount = "trkn",
 	disc = "disk",
 	discCount = "disk",
+	cover = "covr",
 }
 
 -- New items are added in this order, so the same change always writes the same file.
-local ORDER = { "title", "artist", "album", "albumArtist", "track", "trackCount", "disc", "discCount", "date", "genre", "comment" }
+local ORDER = { "title", "artist", "album", "albumArtist", "track", "trackCount", "disc", "discCount", "date", "genre", "comment", "cover" }
 
 -- The handler a meta box needs before its item list. It says the list holds movie directory tags.
 local HDLR = "\0\0\0\33" .. "hdlr" .. "\0\0\0\0" .. "\0\0\0\0" .. "mdir" .. "appl" .. string.rep("\0", 9)
@@ -344,7 +346,8 @@ end
 --- What each changed item will be written as. A plan returns the new item, nil to drop it, or nil
 --- and an error.
 ---@param changes treble.TagChanges
----@return table<string, treble.write.mp4.Plan>
+---@return table<string, treble.write.mp4.Plan>? plans
+---@return string? err
 local function plansFor(changes)
 	---@type table<string, treble.write.mp4.Plan>
 	local plans = {}
@@ -386,6 +389,24 @@ local function plansFor(changes)
 		plans["disk"] = { write = write }
 	end
 
+	if changes.cover ~= nil then
+		local picture = nil
+		if changes.cover ~= false then
+			local loaded, err = cover.read(changes.cover)
+			if loaded == nil then return nil, err end
+			picture = loaded
+		end
+		---@type fun(item: treble.write.mp4.Box?): string?, string?
+		local write
+		if picture == nil then
+			write = function(item) return nil end
+		else
+			local kind = picture.mime == "image/png" and 14 or 13
+			write = function(item) return atom("covr", dataAtom(kind, assert(picture).data)) end
+		end
+		plans["covr"] = { write = write }
+	end
+
 	return plans
 end
 
@@ -396,7 +417,8 @@ end
 ---@return string? err
 local function editIlst(body, changes)
 	local items, tail = parseBoxes(body)
-	local plans = plansFor(changes)
+	local plans, planErr = plansFor(changes)
+	if plans == nil then return nil, planErr end
 	local out = buffer.new()
 
 	---@type table<string, boolean>

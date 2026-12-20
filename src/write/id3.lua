@@ -3,6 +3,7 @@
 -- to deal with the version the file happened to carry.
 local bit = require("bit")
 local buffer = require("string.buffer")
+local cover = require("treble.write.cover")
 
 -- The largest value a synchsafe integer can hold.
 local SYNCHSAFE_LIMIT = 0x10000000
@@ -306,6 +307,61 @@ local function applyDate(frames, changes)
 	return frames
 end
 
+--- Whether an APIC frame is a front cover. The MIME type comes first in Latin-1, then the type byte.
+---@param payload string
+---@return boolean
+local function isFrontCover(payload)
+	if #payload < 3 then return false end
+	local mimeEnd = string.find(payload, "\0", 2, true)
+	if mimeEnd == nil then return false end
+	return string.byte(payload, mimeEnd + 1) == 3
+end
+
+---@param picture { mime: string, data: string }
+---@return string
+local function pictureBody(picture)
+	-- Encoding 3 is UTF-8: the MIME type is Latin-1, then the front cover type, an empty
+	-- description and the encoded image.
+	return string.char(3) .. picture.mime .. "\0" .. string.char(3) .. "\0" .. picture.data
+end
+
+---@param frames treble.write.id3.Frame[]
+---@param changes treble.TagChanges
+---@return treble.write.id3.Frame[]? frames
+---@return string? err
+local function applyCover(frames, changes)
+	if changes.cover == nil then return frames end
+
+	local picture = nil
+	if changes.cover ~= false then
+		local loaded, err = cover.read(changes.cover)
+		if loaded == nil then return nil, err end
+		picture = loaded
+	end
+
+	local out = {}
+	local replaced = false
+	for _, frame in ipairs(frames) do
+		if frame.id == "APIC" and isFrontCover(frame.body) then
+			if picture ~= nil and not replaced then
+				out[#out + 1] = {
+					id = "APIC",
+					status = frame.status,
+					format = 0,
+					body = pictureBody(picture),
+				}
+				replaced = true
+			end
+		else
+			out[#out + 1] = frame
+		end
+	end
+	if picture ~= nil and not replaced then
+		out[#out + 1] = { id = "APIC", status = 0, format = 0, body = pictureBody(picture) }
+	end
+	return out
+end
+
 ---@class treble.write.id3.Parsed
 ---@field frames treble.write.id3.Frame[]
 ---@field audioAt number # 1 based offset of the first byte after the tag
@@ -478,6 +534,10 @@ local function write(data, changes)
 	if changes.comment ~= nil then
 		frames = applyComment(frames, changes.comment)
 	end
+
+	local covered, coverErr = applyCover(frames, changes)
+	if covered == nil then return nil, coverErr end
+	frames = covered
 
 	return pack(frames, data:sub(audioAt))
 end

@@ -1,11 +1,14 @@
--- FLAC keeps its tags in a VORBIS_COMMENT metadata block. The block is rebuilt with the changes and
--- every other block and the audio frames are copied as they are; a file without the block gets one
--- after STREAMINFO. An ID3v2 tag some taggers put before "fLaC" is kept in front.
+-- FLAC keeps its tags in a VORBIS_COMMENT metadata block and its cover in a PICTURE block. The
+-- blocks are rebuilt with the changes and every other block and the audio frames are copied as
+-- they are; a file without the block gets one after STREAMINFO. An ID3v2 tag some taggers put
+-- before "fLaC" is kept in front.
 local buffer = require("string.buffer")
 local vorbis = require("treble.write.vorbis")
+local cover = require("treble.write.cover")
 
 local STREAMINFO = 0
 local VORBIS_COMMENT = 4
+local PICTURE = 6
 local MAX_BLOCK = 16777215
 
 ---@param data string
@@ -47,6 +50,13 @@ return function(data, changes)
 	local marker = markerAt(data)
 	if marker == nil then return nil, "not a FLAC file" end
 
+	local picture = nil
+	if changes.cover ~= nil and changes.cover ~= false then
+		local loaded, err = cover.read(changes.cover)
+		if loaded == nil then return nil, err end
+		picture = loaded
+	end
+
 	---@type { kind: number, body: string }[]
 	local blocks = {}
 	local at = marker + 4
@@ -62,10 +72,35 @@ return function(data, changes)
 	end
 	if blocks[1].kind ~= STREAMINFO then return nil, "STREAMINFO is not the first block" end
 
+	if changes.cover ~= nil then
+		local kept = {}
+		for _, block in ipairs(blocks) do
+			if block.kind ~= PICTURE or cover.blockType(block.body) ~= 3 then
+				kept[#kept + 1] = block
+			end
+		end
+		-- The new picture goes last: a reader that keeps one picture block keeps the last it sees.
+		if picture ~= nil then
+			kept[#kept + 1] = { kind = PICTURE, body = cover.block(picture) }
+		end
+		blocks = kept
+	end
+
+	-- A front cover kept in the comments would shadow the PICTURE block a reader prefers, so a
+	-- changed cover takes it out of the comment list as well.
+	local commentChanges = changes
+	if changes.cover ~= nil then
+		commentChanges = {}
+		for field, value in pairs(changes) do
+			if field ~= "cover" then commentChanges[field] = value end
+		end
+		commentChanges.cover = false
+	end
+
 	local found = false
 	for _, block in ipairs(blocks) do
 		if block.kind == VORBIS_COMMENT then
-			local body, err = vorbis.rewrite(block.body, 1, changes)
+			local body, err = vorbis.rewrite(block.body, 1, commentChanges)
 			if body == nil then return nil, err end
 			block.body = body
 			found = true
@@ -73,9 +108,13 @@ return function(data, changes)
 		end
 	end
 	if not found then
-		local out = buffer.new()
-		vorbis.put(out, { vendor = "treble", list = vorbis.apply({}, changes), rest = "" })
-		table.insert(blocks, 2, { kind = VORBIS_COMMENT, body = out:tostring() })
+		local list, err = vorbis.apply({}, commentChanges)
+		if list == nil then return nil, err end
+		if #list > 0 or changes.cover == nil then
+			local out = buffer.new()
+			vorbis.put(out, { vendor = "treble", list = list, rest = "" })
+			table.insert(blocks, 2, { kind = VORBIS_COMMENT, body = out:tostring() })
+		end
 	end
 
 	local out = buffer.new(#data + 4096)
