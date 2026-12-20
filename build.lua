@@ -8,7 +8,7 @@ local build = require("lde-build")
 local bit = require("bit")
 
 -- Bump when the recipe changes in a way the cache key cannot see.
-local RECIPE_VERSION = 9
+local RECIPE_VERSION = 10
 
 local DR_MP3_VERSION = "mp3-0.7.3"
 local DR_FLAC_VERSION = "flac-0.13.3"
@@ -344,103 +344,131 @@ if isMac then
 	shim = shim .. build:read("native/coreaudio.c")
 end
 local cacheKey = table.concat({ RECIPE_VERSION, DR_MP3_VERSION, DR_FLAC_VERSION, OGG_VERSION, OPUS_VERSION, OPUSFILE_VERSION, FDK_AAC_VERSION, build.target, hash(shim) }, "-")
-local cachedLibrary = string.format("%s/%s-%s-%s", CACHE_DIR, CACHE_NAME, cacheKey, libraryName)
+local cacheObjDir = string.format("%s/%s-%s-obj", CACHE_DIR, CACHE_NAME, cacheKey)
+local cacheManifest = cacheObjDir .. "/objects.txt"
 
-if build:exists(cachedLibrary) then
-	build:copy(cachedLibrary, libraryName)
-	return
+---@param name string
+---@return string
+local function cachedObject(name)
+	return cacheObjDir .. "/" .. name
 end
 
-for _, entry in ipairs(VENDORED) do
-	fetch(entry)
+-- The compiled objects are cached rather than the linked library, so a cache
+-- hit still links through build:cc and writes the static-link sidecar beside
+-- the library.
+local cacheHit = false
+if build:exists(cacheManifest) then
+	local names = {}
+	cacheHit = true
+	for name in build:read(cacheManifest):gmatch("[^\n]+") do
+		if not build:exists(cachedObject(name)) then
+			cacheHit = false
+			break
+		end
+		names[#names + 1] = name
+	end
+	if cacheHit and #names > 0 then
+		for _, name in ipairs(names) do
+			build:copy(cachedObject(name), name)
+			objects[#objects + 1] = name
+		end
+	else
+		cacheHit = false
+	end
 end
 
-local drMp3Dir = entryDir(VENDORED[1])
-local drFlacDir = entryDir(VENDORED[2])
-local oggDir = entryDir(VENDORED[3])
-local opusDir = entryDir(VENDORED[4])
-local opusfileDir = entryDir(VENDORED[5])
-local fdkDir = entryDir(VENDORED[6])
+if not cacheHit then
+	for _, entry in ipairs(VENDORED) do
+		fetch(entry)
+	end
 
-writeOggConfig(oggDir)
+	local drMp3Dir = entryDir(VENDORED[1])
+	local drFlacDir = entryDir(VENDORED[2])
+	local oggDir = entryDir(VENDORED[3])
+	local opusDir = entryDir(VENDORED[4])
+	local opusfileDir = entryDir(VENDORED[5])
+	local fdkDir = entryDir(VENDORED[6])
 
--- libogg
-compile({ oggDir .. "/src/bitwise.c", oggDir .. "/src/framing.c" }, { "-I" .. oggDir .. "/include" })
+	writeOggConfig(oggDir)
 
--- libopus, without its DEEP_PLC and DRED extras: those need generated weight
--- blobs and nothing here decodes them.
-local opusSources = {}
-for _, list in ipairs(OPUS_LISTS) do
-	for _, source in ipairs(sourceList(opusDir .. "/" .. list.file, list.names)) do
-		if not ENCODER_SOURCES[source:match("[^/]+$")] then
-			opusSources[#opusSources + 1] = opusDir .. "/" .. source
+	-- libogg
+	compile({ oggDir .. "/src/bitwise.c", oggDir .. "/src/framing.c" }, { "-I" .. oggDir .. "/include" })
+
+	-- libopus, without its DEEP_PLC and DRED extras: those need generated weight
+	-- blobs and nothing here decodes them.
+	local opusSources = {}
+	for _, list in ipairs(OPUS_LISTS) do
+		for _, source in ipairs(sourceList(opusDir .. "/" .. list.file, list.names)) do
+			if not ENCODER_SOURCES[source:match("[^/]+$")] then
+				opusSources[#opusSources + 1] = opusDir .. "/" .. source
+			end
 		end
 	end
-end
 
-compile(opusSources, {
-	"-DOPUS_BUILD",
-	"-DVAR_ARRAYS",
-	"-I" .. opusDir .. "/include",
-	"-I" .. opusDir .. "/celt",
-	"-I" .. opusDir .. "/silk",
-	"-I" .. opusDir .. "/silk/float",
-})
+	compile(opusSources, {
+		"-DOPUS_BUILD",
+		"-DVAR_ARRAYS",
+		"-I" .. opusDir .. "/include",
+		"-I" .. opusDir .. "/celt",
+		"-I" .. opusDir .. "/silk",
+		"-I" .. opusDir .. "/silk/float",
+	})
 
--- libopusfile, which reads the ogg container and seeks inside it
-compile({
-	opusfileDir .. "/src/info.c",
-	opusfileDir .. "/src/internal.c",
-	opusfileDir .. "/src/opusfile.c",
-	opusfileDir .. "/src/stream.c",
-}, {
-	"-I" .. opusfileDir .. "/include",
-	"-I" .. oggDir .. "/include",
-	"-I" .. opusDir .. "/include",
-})
+	-- libopusfile, which reads the ogg container and seeks inside it
+	compile({
+		opusfileDir .. "/src/info.c",
+		opusfileDir .. "/src/internal.c",
+		opusfileDir .. "/src/opusfile.c",
+		opusfileDir .. "/src/stream.c",
+	}, {
+		"-I" .. opusfileDir .. "/include",
+		"-I" .. oggDir .. "/include",
+		"-I" .. opusDir .. "/include",
+	})
 
--- FDK-AAC's decoder. The sources are C++ only in syntax: they use no
--- exceptions, RTTI or standard library containers, so compiling them that way
--- keeps libstdc++ and libc++ out of the library's NEEDED entries. --no-undefined
--- and the tests catch a source that starts leaning on either.
-local fdkSources = {}
-for _, list in ipairs(FDK_AAC_LISTS) do
-	for _, source in ipairs(sourceList(fdkDir .. "/" .. list.file, list.names)) do
-		fdkSources[#fdkSources + 1] = fdkDir .. "/" .. source
+	-- FDK-AAC's decoder. The sources are C++ only in syntax: they use no
+	-- exceptions, RTTI or standard library containers, so compiling them that way
+	-- keeps libstdc++ and libc++ out of the library's NEEDED entries. --no-undefined
+	-- and the tests catch a source that starts leaning on either.
+	local fdkSources = {}
+	for _, list in ipairs(FDK_AAC_LISTS) do
+		for _, source in ipairs(sourceList(fdkDir .. "/" .. list.file, list.names)) do
+			fdkSources[#fdkSources + 1] = fdkDir .. "/" .. source
+		end
 	end
-end
 
-local fdkFlags = {
-	"-fno-exceptions",
-	"-fno-rtti",
-	"-I" .. fdkDir .. "/libAACdec/include",
-	"-I" .. fdkDir .. "/libArithCoding/include",
-	"-I" .. fdkDir .. "/libDRCdec/include",
-	"-I" .. fdkDir .. "/libFDK/include",
-	"-I" .. fdkDir .. "/libMpegTPDec/include",
-	"-I" .. fdkDir .. "/libPCMutils/include",
-	"-I" .. fdkDir .. "/libSACdec/include",
-	"-I" .. fdkDir .. "/libSBRdec/include",
-	"-I" .. fdkDir .. "/libSYS/include",
-}
+	local fdkFlags = {
+		"-fno-exceptions",
+		"-fno-rtti",
+		"-I" .. fdkDir .. "/libAACdec/include",
+		"-I" .. fdkDir .. "/libArithCoding/include",
+		"-I" .. fdkDir .. "/libDRCdec/include",
+		"-I" .. fdkDir .. "/libFDK/include",
+		"-I" .. fdkDir .. "/libMpegTPDec/include",
+		"-I" .. fdkDir .. "/libPCMutils/include",
+		"-I" .. fdkDir .. "/libSACdec/include",
+		"-I" .. fdkDir .. "/libSBRdec/include",
+		"-I" .. fdkDir .. "/libSYS/include",
+	}
 
-if isAndroid then
-	-- The NDK defines __ANDROID__, which FDK reads as a signal to include
-	-- <log/log.h> and call liblog's android_errorWriteLog from two SBR paths.
-	-- The NDK does not ship that header, and the call only logs a warning, so
-	-- the macro is hidden from FDK rather than linking liblog for it.
-	fdkFlags[#fdkFlags + 1] = "-U__ANDROID__"
-end
+	if isAndroid then
+		-- The NDK defines __ANDROID__, which FDK reads as a signal to include
+		-- <log/log.h> and call liblog's android_errorWriteLog from two SBR paths.
+		-- The NDK does not ship that header, and the call only logs a warning, so
+		-- the macro is hidden from FDK rather than linking liblog for it.
+		fdkFlags[#fdkFlags + 1] = "-U__ANDROID__"
+	end
 
-compile(fdkSources, fdkFlags)
+	compile(fdkSources, fdkFlags)
 
--- dr_mp3 and dr_flac behind the shims in src/native, copied in as native/*.c
-compile({ "native/mp3.c" }, { "-I" .. drMp3Dir })
-compile({ "native/flac.c" }, { "-I" .. drFlacDir })
+	-- dr_mp3 and dr_flac behind the shims in src/native, copied in as native/*.c
+	compile({ "native/mp3.c" }, { "-I" .. drMp3Dir })
+	compile({ "native/flac.c" }, { "-I" .. drFlacDir })
 
--- The macOS backend needs the system audio frameworks, not a vendored library.
-if isMac then
-	compile({ "native/coreaudio.c" }, {})
+	-- The macOS backend needs the system audio frameworks, not a vendored library.
+	if isMac then
+		compile({ "native/coreaudio.c" }, {})
+	end
 end
 
 -- Only these symbols are called from Lua. Hiding the rest lets the linker drop
@@ -520,12 +548,19 @@ end
 
 build:cc(linkArgs)
 
-for _, object in ipairs(objects) do
-	build:delete(object)
-end
-
 if not build:exists(libraryName) then
 	error("the C decoders did not link into " .. libraryName)
 end
 
-build:copy(libraryName, cachedLibrary)
+if not cacheHit then
+	-- Write the manifest first so it creates the cache directory; a partial copy
+	-- fails the per-object existence check on the next run and rebuilds.
+	build:write(cacheManifest, table.concat(objects, "\n") .. "\n")
+	for _, object in ipairs(objects) do
+		build:copy(object, cachedObject(object))
+	end
+end
+
+for _, object in ipairs(objects) do
+	build:delete(object)
+end
