@@ -6,8 +6,18 @@
  * audio thread.
  */
 
+#include <TargetConditionals.h>
 #include <AudioToolbox/AudioToolbox.h>
+#if !TARGET_OS_IPHONE
 #include <CoreAudio/CoreAudio.h>
+#endif
+
+#if TARGET_OS_IPHONE
+#include <dispatch/dispatch.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#include <pthread.h>
+#endif
 
 #include <stdlib.h>
 #include <string.h>
@@ -26,10 +36,303 @@ typedef struct treble_core {
 	volatile uint32_t writeIndex; /* Frames pushed by Lua. */
 	volatile uint32_t readIndex;  /* Frames pulled by the audio thread. */
 	double sampleRate;
-	int isRunning;
+	volatile int isRunning;
+#if TARGET_OS_IPHONE
+	struct treble_core* next;
+	volatile int isInterrupted; /* The system stopped us; resume when it says so. */
+	volatile int needsReopen;   /* The unit is gone; Lua must close and open again. */
+#endif
 } treble_core;
 
 void treble_core_close(void* handle);
+
+#if TARGET_OS_IPHONE
+/* iOS has no output device picker: there is one route, chosen by the system, and
+ * the RemoteIO unit is the only way to render to it. The audio session is told
+ * what kind of audio we are before the unit starts, because without a playback
+ * category a phone call or the silent switch leaves the stream with nothing to
+ * do. The Objective-C calls go through the runtime so this file stays plain C,
+ * and the notification observer is a class made at run time for the same
+ * reason: there is no Objective-C compiler in this build. */
+
+extern void* const AVAudioSessionCategoryPlayback;
+
+static pthread_mutex_t treble_core_lock = PTHREAD_MUTEX_INITIALIZER;
+static treble_core* treble_cores = NULL;
+static id treble_observer = nil;
+
+static id treble_core_string(const char* text)
+{
+	Class cls = (Class)objc_getClass("NSString");
+
+	if (cls == NULL) {
+		return nil;
+	}
+
+	return ((id (*)(id, SEL, const char*))objc_msgSend)((id)cls,
+		sel_registerName("stringWithUTF8String:"), text);
+}
+
+static id treble_core_session(void)
+{
+	Class cls = (Class)objc_getClass("AVAudioSession");
+
+	if (cls == NULL) {
+		return nil;
+	}
+
+	return ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("sharedInstance"));
+}
+
+/* Makes sure the session is a playback session and is active. Returns 0 when the
+ * system refused, which is a reason to fail an open rather than start a unit that
+ * will stay silent. */
+static int treble_core_session_activate_direct(void)
+{
+	id session = treble_core_session();
+	id error = nil;
+	BOOL ok;
+
+	if (session == nil) {
+		return 0;
+	}
+
+	ok = ((BOOL (*)(id, SEL, id, unsigned long, id*))objc_msgSend)(session,
+		sel_registerName("setCategory:withOptions:error:"),
+		(id)AVAudioSessionCategoryPlayback, 0, &error);
+	if (!ok) {
+		return 0;
+	}
+
+	ok = ((BOOL (*)(id, SEL, BOOL, id*))objc_msgSend)(session,
+		sel_registerName("setActive:error:"), YES, &error);
+
+	return ok ? 1 : 0;
+}
+
+static void treble_core_activate_work(void* context)
+{
+	*(int*)context = treble_core_session_activate_direct();
+}
+
+/* UIKit and AVAudioSession are main-thread affairs; Lua runs on a thread of its
+ * own, so the session work is hopped over with dispatch_sync_f. The notification
+ * handlers already run their resume on the main thread and land in the direct
+ * function through pthread_main_np. */
+static int treble_core_session_activate(void)
+{
+	int ok;
+
+	if (pthread_main_np()) {
+		return treble_core_session_activate_direct();
+	}
+
+	ok = 0;
+	dispatch_sync_f(dispatch_get_main_queue(), &ok, treble_core_activate_work);
+
+	return ok;
+}
+
+static void treble_core_deactivate_direct(void)
+{
+	id session = treble_core_session();
+	id error = nil;
+
+	if (session == nil) {
+		return;
+	}
+
+	((BOOL (*)(id, SEL, BOOL, id*))objc_msgSend)(session,
+		sel_registerName("setActive:error:"), NO, &error);
+}
+
+static void treble_core_deactivate_work(void* context)
+{
+	(void)context;
+	treble_core_deactivate_direct();
+}
+
+static void treble_core_deactivate(void)
+{
+	if (pthread_main_np()) {
+		treble_core_deactivate_direct();
+		return;
+	}
+
+	dispatch_sync_f(dispatch_get_main_queue(), NULL, treble_core_deactivate_work);
+}
+
+static void treble_core_resume(id self, SEL cmd, id argument);
+
+/* The system stops and restarts audio around phone calls, alarms and other
+ * interruptions. Began: stop the unit but remember that the stream wants to run.
+ * Ended: go back to the main thread, reactivate the session and start the units
+ * that were running. A session that will not come back marks the stream broken
+ * so the player reopens it at the position it had reached. */
+static void treble_core_interruption(id self, SEL cmd, id notification)
+{
+	id info = ((id (*)(id, SEL))objc_msgSend)(notification, sel_registerName("userInfo"));
+	id number = nil;
+	int type = -1;
+
+	if (info != nil) {
+		number = ((id (*)(id, SEL, id))objc_msgSend)(info, sel_registerName("objectForKey:"),
+			treble_core_string("AVAudioSessionInterruptionTypeKey"));
+	}
+
+	if (number != nil) {
+		type = ((int (*)(id, SEL))objc_msgSend)(number, sel_registerName("intValue"));
+	}
+
+	if (type == 1) {
+		treble_core* core;
+
+		pthread_mutex_lock(&treble_core_lock);
+		for (core = treble_cores; core != NULL; core = core->next) {
+			if (core->isRunning) {
+				AudioOutputUnitStop(core->unit);
+				core->isInterrupted = 1;
+			}
+		}
+		pthread_mutex_unlock(&treble_core_lock);
+	} else if (type == 0) {
+		/* AVAudioSession wants its activation on the main thread; NSObject's
+		 * performSelectorOnMainThread: does that without needing blocks. */
+		((void (*)(id, SEL, SEL, id, BOOL))objc_msgSend)(self,
+			sel_registerName("performSelectorOnMainThread:withObject:waitUntilDone:"),
+			sel_registerName("resumeOnMain:"), nil, NO);
+	}
+}
+
+static void treble_core_resume(id self, SEL cmd, id argument)
+{
+	treble_core* core;
+	int active = 0;
+	int any = 0;
+
+	pthread_mutex_lock(&treble_core_lock);
+	for (core = treble_cores; core != NULL; core = core->next) {
+		if (core->isInterrupted) {
+			any = 1;
+			break;
+		}
+	}
+	if (any) {
+		active = treble_core_session_activate();
+	}
+
+	for (core = treble_cores; core != NULL; core = core->next) {
+		if (!core->isInterrupted) {
+			continue;
+		}
+
+		core->isInterrupted = 0;
+		if (core->isRunning && (!active || AudioOutputUnitStart(core->unit) != noErr)) {
+			core->needsReopen = 1;
+		}
+	}
+	pthread_mutex_unlock(&treble_core_lock);
+}
+
+/* Unplugging the device that was playing moves the route somewhere else. A
+ * start on the new route is usually all it needs; if that fails the stream is
+ * marked broken and reopened. */
+static void treble_core_route_change(id self, SEL cmd, id notification)
+{
+	id info = ((id (*)(id, SEL))objc_msgSend)(notification, sel_registerName("userInfo"));
+	id number = nil;
+
+	if (info != nil) {
+		number = ((id (*)(id, SEL, id))objc_msgSend)(info, sel_registerName("objectForKey:"),
+			treble_core_string("AVAudioSessionRouteChangeReasonKey"));
+	}
+
+	if (number != nil) {
+		int reason = ((int (*)(id, SEL))objc_msgSend)(number, sel_registerName("intValue"));
+
+		/* AVAudioSessionRouteChangeReasonOldDeviceUnavailable: the route the
+		 * unit was rendering to is gone, so stop and let the main thread start
+		 * it again on the new route. */
+		if (reason == 2) {
+			treble_core* core;
+
+			pthread_mutex_lock(&treble_core_lock);
+			for (core = treble_cores; core != NULL; core = core->next) {
+				if (core->isRunning && !core->isInterrupted) {
+					AudioOutputUnitStop(core->unit);
+					core->isInterrupted = 1;
+				}
+			}
+			pthread_mutex_unlock(&treble_core_lock);
+
+			((void (*)(id, SEL, SEL, id, BOOL))objc_msgSend)(self,
+				sel_registerName("performSelectorOnMainThread:withObject:waitUntilDone:"),
+				sel_registerName("resumeOnMain:"), nil, NO);
+		}
+	}
+}
+
+/* After a media services reset every AudioUnit belongs to a dead audio server,
+ * so there is nothing to resume: the player has to reopen the stream. */
+static void treble_core_media_reset(id self, SEL cmd, id notification)
+{
+	treble_core* core;
+
+	pthread_mutex_lock(&treble_core_lock);
+	for (core = treble_cores; core != NULL; core = core->next) {
+		core->needsReopen = 1;
+		core->isRunning = 0;
+	}
+	pthread_mutex_unlock(&treble_core_lock);
+}
+
+static void treble_core_observe(void)
+{
+	Class cls;
+	id observer;
+	id center;
+
+	if (treble_observer != nil) {
+		return;
+	}
+
+	cls = (Class)objc_getClass("TrebleCoreObserver");
+	if (cls == NULL) {
+		cls = objc_allocateClassPair((Class)objc_getClass("NSObject"), "TrebleCoreObserver", 0);
+		if (cls == NULL) {
+			return;
+		}
+
+		class_addMethod(cls, sel_registerName("handleInterruption:"), (IMP)treble_core_interruption, "v@:@");
+		class_addMethod(cls, sel_registerName("handleRouteChange:"), (IMP)treble_core_route_change, "v@:@");
+		class_addMethod(cls, sel_registerName("handleMediaReset:"), (IMP)treble_core_media_reset, "v@:@");
+		class_addMethod(cls, sel_registerName("resumeOnMain:"), (IMP)treble_core_resume, "v@:@");
+		objc_registerClassPair(cls);
+	}
+
+	observer = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("new"));
+	center = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSNotificationCenter"),
+		sel_registerName("defaultCenter"));
+	if (observer == nil || center == nil) {
+		return;
+	}
+
+	((void (*)(id, SEL, id, SEL, id, id))objc_msgSend)(center,
+		sel_registerName("addObserver:selector:name:object:"),
+		observer, sel_registerName("handleInterruption:"),
+		treble_core_string("AVAudioSessionInterruptionNotification"), nil);
+	((void (*)(id, SEL, id, SEL, id, id))objc_msgSend)(center,
+		sel_registerName("addObserver:selector:name:object:"),
+		observer, sel_registerName("handleRouteChange:"),
+		treble_core_string("AVAudioSessionRouteChangeNotification"), nil);
+	((void (*)(id, SEL, id, SEL, id, id))objc_msgSend)(center,
+		sel_registerName("addObserver:selector:name:object:"),
+		observer, sel_registerName("handleMediaReset:"),
+		treble_core_string("AVAudioSessionMediaServicesWereResetNotification"), nil);
+
+	treble_observer = observer;
+}
+#endif
 
 static OSStatus treble_core_render(
 	void* userData,
@@ -95,12 +398,29 @@ void* treble_core_open(double sampleRate, unsigned int channels, unsigned int de
 		return NULL;
 	}
 
+#if TARGET_OS_IPHONE
+	/* The session is configured before the unit exists so the route and the
+	 * category are settled by the time the unit asks for hardware. */
+	if (!treble_core_session_activate()) {
+		free(core->ring);
+		free(core);
+		return NULL;
+	}
+
+	treble_core_observe();
+#endif
+
 	description.componentType = kAudioUnitType_Output;
+#if TARGET_OS_IPHONE
+	/* RemoteIO is the only output unit iOS offers; the system picks the route. */
+	description.componentSubType = kAudioUnitSubType_RemoteIO;
+#else
 	/* A machine with no audio hardware falls back to the generic output unit,
 	 * which runs the same callback and timing without a device behind it. */
 	description.componentSubType = deviceId == TREBLE_CORE_NO_DEVICE
 		? kAudioUnitSubType_GenericOutput
 		: kAudioUnitSubType_DefaultOutput;
+#endif
 	description.componentManufacturer = kAudioUnitManufacturer_Apple;
 	description.componentFlags = 0;
 	description.componentFlagsMask = 0;
@@ -119,12 +439,14 @@ void* treble_core_open(double sampleRate, unsigned int channels, unsigned int de
 		return NULL;
 	}
 
+#if !TARGET_OS_IPHONE
 	if (deviceId != 0 && deviceId != TREBLE_CORE_NO_DEVICE) {
 		AudioDeviceID device = (AudioDeviceID)deviceId;
 
 		AudioUnitSetProperty(core->unit, kAudioOutputUnitProperty_CurrentDevice,
 			kAudioUnitScope_Global, 0, &device, sizeof(device));
 	}
+#endif
 
 	memset(&format, 0, sizeof(format));
 	format.mSampleRate = sampleRate;
@@ -158,6 +480,13 @@ void* treble_core_open(double sampleRate, unsigned int channels, unsigned int de
 		return NULL;
 	}
 
+#if TARGET_OS_IPHONE
+	pthread_mutex_lock(&treble_core_lock);
+	core->next = treble_cores;
+	treble_cores = core;
+	pthread_mutex_unlock(&treble_core_lock);
+#endif
+
 	return core;
 }
 
@@ -168,9 +497,30 @@ void treble_core_start(void* handle)
 		return;
 	}
 
+#if TARGET_OS_IPHONE
+	if (!treble_core_session_activate()) {
+		return;
+	}
+
+	pthread_mutex_lock(&treble_core_lock);
+	if (core->isRunning) {
+		pthread_mutex_unlock(&treble_core_lock);
+		return;
+	}
+
+	/* A start asked for during a phone call is remembered, not attempted: the
+	 * interruption's end handler will start the unit once the call is over. */
+	if (core->isInterrupted) {
+		core->isRunning = 1;
+	} else if (AudioOutputUnitStart(core->unit) == noErr) {
+		core->isRunning = 1;
+	}
+	pthread_mutex_unlock(&treble_core_lock);
+#else
 	if (AudioOutputUnitStart(core->unit) == noErr) {
 		core->isRunning = 1;
 	}
+#endif
 }
 
 void treble_core_stop(void* handle)
@@ -180,8 +530,17 @@ void treble_core_stop(void* handle)
 		return;
 	}
 
+#if TARGET_OS_IPHONE
+	pthread_mutex_lock(&treble_core_lock);
+	if (core->isRunning) {
+		AudioOutputUnitStop(core->unit);
+		core->isRunning = 0;
+	}
+	pthread_mutex_unlock(&treble_core_lock);
+#else
 	AudioOutputUnitStop(core->unit);
 	core->isRunning = 0;
+#endif
 }
 
 /* Frames the ring can take right now. */
@@ -259,13 +618,61 @@ void treble_core_close(void* handle)
 		return;
 	}
 
+#if TARGET_OS_IPHONE
+	{
+		treble_core** link;
+		int remaining = 0;
+		int deactivate;
+
+		pthread_mutex_lock(&treble_core_lock);
+		for (link = &treble_cores; *link != NULL; link = &(*link)->next) {
+			if (*link == core) {
+				*link = core->next;
+				break;
+			}
+		}
+		remaining = treble_cores != NULL;
+		if (core->unit != NULL) {
+			AudioOutputUnitStop(core->unit);
+			AudioUnitUninitialize(core->unit);
+			AudioComponentInstanceDispose(core->unit);
+			core->unit = NULL;
+		}
+		deactivate = !remaining;
+		pthread_mutex_unlock(&treble_core_lock);
+
+		/* The session goes on the main thread, so it must not hold the lock:
+		 * the notification handlers on the main thread take that lock too. */
+		if (deactivate) {
+			treble_core_deactivate();
+		}
+	}
+#else
 	if (core->unit != NULL) {
 		AudioOutputUnitStop(core->unit);
 		AudioUnitUninitialize(core->unit);
 		AudioComponentInstanceDispose(core->unit);
 		core->unit = NULL;
 	}
+#endif
 
 	free(core->ring);
 	free(core);
+}
+
+/* Nonzero when the unit died underneath the stream (a media services reset or
+ * a route that would not restart) and Lua has to close and reopen it. */
+int treble_core_poll(void* handle)
+{
+	treble_core* core = handle;
+
+	if (core == NULL) {
+		return 1;
+	}
+
+#if TARGET_OS_IPHONE
+	return core->needsReopen != 0;
+#else
+	return 0;
+#endif
 }

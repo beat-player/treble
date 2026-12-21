@@ -1,8 +1,10 @@
--- macOS output through CoreAudio, by way of the AudioUnit shim in src/native.
+-- macOS and iOS output through CoreAudio, by way of the AudioUnit shim in src/native.
 --
 -- The render callback runs on the audio thread and only touches the shim's ring
 -- buffer, so this side stays a push model like the other backends: ask how much
 -- fits, write that much, and read the position back from the frames still queued.
+-- On iOS the shim uses the RemoteIO unit and the system's playback route; there
+-- is no device to choose and no device list, only the default route.
 local ffi = require("ffi")
 local native = require("treble.native")
 
@@ -17,6 +19,7 @@ ffi.cdef([[
 	unsigned int treble_core_write(void *handle, const short *samples, unsigned int frames);
 	void treble_core_flush(void *handle);
 	void treble_core_close(void *handle);
+	int treble_core_poll(void *handle);
 ]])
 
 ---@class treble.raw.coreaudio
@@ -58,6 +61,16 @@ function Stream:setPaused(isPaused)
 	end
 end
 
+--- True when the unit behind the stream died (for example after an audio
+--- services reset) and the player has to close and reopen it.
+function Stream:isBroken()
+	if self.handle == nil then
+		return true
+	end
+
+	return native.lib.treble_core_poll(self.handle) ~= 0
+end
+
 --- Drops what is queued, which is what a seek or a skip needs.
 function Stream:flush()
 	native.lib.treble_core_flush(self.handle)
@@ -87,12 +100,16 @@ end
 ---@return string? err
 function coreaudio.open(sampleRate, channels, device)
 	local deviceId = 0
-	if device == "none" then
-		-- No device behind it, which is how the backend is exercised on a machine
-		-- without audio hardware.
-		deviceId = 0xFFFFFFFF
-	elseif device ~= nil and device ~= "" then
-		deviceId = tonumber(device) or 0
+	if jit.ios ~= true then
+		-- Device selection is a macOS thing: iOS has one output route, picked by
+		-- the system, and the shim always opens the RemoteIO unit there.
+		if device == "none" then
+			-- No device behind it, which is how the backend is exercised on a machine
+			-- without audio hardware.
+			deviceId = 0xFFFFFFFF
+		elseif device ~= nil and device ~= "" then
+			deviceId = tonumber(device) or 0
+		end
 	end
 
 	local handle = native.lib.treble_core_open(sampleRate, channels, deviceId)

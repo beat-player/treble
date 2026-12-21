@@ -32,7 +32,10 @@ local isWindows = target:find("windows", 1, true) ~= nil or target:find("mingw",
 -- clang that targets MSVC, which hands its arguments to lld-link or link.exe and
 -- rejects both -fPIC and the GNU linker options.
 local isMsvc = target:find("msvc", 1, true) ~= nil
-local isMac = target:find("apple", 1, true) ~= nil or target:find("darwin", 1, true) ~= nil
+-- iOS shares the Apple triple shape but not the macOS link: it builds a bundle
+-- and has no HAL devices, and the shim picks RemoteIO from TARGET_OS_IPHONE.
+local isIos = target:find("-apple-ios", 1, true) ~= nil
+local isApple = target:find("apple", 1, true) ~= nil or target:find("darwin", 1, true) ~= nil
 local libraryName = isWindows and "decoders.dll" or "decoders.so"
 
 ---@class treble.Vendored
@@ -340,7 +343,7 @@ local function compile(sources, flags)
 end
 
 local shim = build:read("native/mp3.c") .. build:read("native/flac.c")
-if isMac then
+if isApple then
 	shim = shim .. build:read("native/coreaudio.c")
 end
 local cacheKey = table.concat({ RECIPE_VERSION, DR_MP3_VERSION, DR_FLAC_VERSION, OGG_VERSION, OPUS_VERSION, OPUSFILE_VERSION, FDK_AAC_VERSION, build.target, hash(shim) }, "-")
@@ -465,8 +468,8 @@ if not cacheHit then
 	compile({ "native/mp3.c" }, { "-I" .. drMp3Dir })
 	compile({ "native/flac.c" }, { "-I" .. drFlacDir })
 
-	-- The macOS backend needs the system audio frameworks, not a vendored library.
-	if isMac then
+	-- The Apple backend needs the system audio frameworks, not a vendored library.
+	if isApple then
 		compile({ "native/coreaudio.c" }, {})
 	end
 end
@@ -490,11 +493,18 @@ build:write("exports.map", EXPORTS)
 
 local linkArgs = { }
 
-if isMac then
+if isApple then
 	linkArgs[#linkArgs + 1] = "-dynamiclib"
 	linkArgs[#linkArgs + 1] = "-Wl,-dead_strip"
 	linkArgs[#linkArgs + 1] = "-framework"
 	linkArgs[#linkArgs + 1] = "AudioToolbox"
+	if isIos then
+		-- The iOS shim talks to AVAudioSession through the Objective-C runtime;
+		-- libobjc is its own dylib and AVFoundation carries the session class.
+		linkArgs[#linkArgs + 1] = "-framework"
+		linkArgs[#linkArgs + 1] = "AVFoundation"
+		linkArgs[#linkArgs + 1] = "-lobjc"
+	end
 	linkArgs[#linkArgs + 1] = "-framework"
 	linkArgs[#linkArgs + 1] = "CoreAudio"
 	linkArgs[#linkArgs + 1] = "-framework"

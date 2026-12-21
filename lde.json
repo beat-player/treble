@@ -10,6 +10,7 @@
 		"linux": ["treble.raw.alsa"],
 		"windows": ["treble.raw.wasapi"],
 		"macos": ["treble.raw.coreaudio"],
+		"ios": ["treble.raw.coreaudio"],
 		"android": ["treble.raw.aaudio"]
 	}
 }
