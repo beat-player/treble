@@ -995,10 +995,14 @@ end
 ---
 --- The tags this returns have no picture in them; `hasPicture` says whether one is there. Read
 --- the picture with `treble.audio.tags` when a view wants it.
+---
+--- The fingerprint of an Ogg file takes a walk through its pages, which on slow storage is reading
+--- the whole file. `skim` leaves that one out.
 ---@param path string
+---@param options { skim: boolean? }?
 ---@return treble.audio.Inspect? info
 ---@return string? err
-function inspect.inspect(path)
+function inspect.inspect(path, options)
 	local file, err = io.open(path, "rb")
 	if file == nil then
 		return nil, "Failed to open audio file: " .. tostring(err)
@@ -1028,7 +1032,7 @@ function inspect.inspect(path)
 			if larger ~= nil and (result == nil or larger.hasPicture) then result = larger end
 		end
 
-		if result ~= nil then
+		if result ~= nil and not (options ~= nil and options.skim) then
 			result.fingerprint = fingerprintOf(result.format, result.duration,
 				opusSamples(file, sizeOf(file)))
 		end

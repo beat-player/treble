@@ -120,3 +120,15 @@ test.it("agrees with the decoder about the properties of a file", function()
 		test.truthy(near(info.duration, probe.duration))
 	end
 end)
+
+test.it("skims a file for everything but a fingerprint that takes reading it all", function()
+	for _, name in ipairs({ "tagged.opus", "tagged.flac", "tagged.mp3" }) do
+		local path = "tests/fixtures/" .. name
+		local whole, skimmed = assert(audio.inspect(path)), assert(audio.inspect(path, { skim = true }))
+		test.equal(skimmed.fingerprint, name ~= "tagged.opus" and whole.fingerprint or nil)
+		test.truthy(whole.fingerprint)
+		test.equal(skimmed.duration, whole.duration)
+		test.equal(skimmed.tags.title, whole.tags.title)
+		test.equal(skimmed.hasPicture, whole.hasPicture)
+	end
+end)

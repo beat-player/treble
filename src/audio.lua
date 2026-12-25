@@ -38,7 +38,7 @@ local function detect(content)
 end
 
 ---@class treble.audio
----@field inspect fun(path: string): treble.audio.Inspect?, string?
+---@field inspect fun(path: string, options: { skim: boolean? }?): treble.audio.Inspect?, string?
 local audio = {}
 
 --- Opens a file as a source, picking the decoder from its first bytes.
