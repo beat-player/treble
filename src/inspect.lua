@@ -9,6 +9,8 @@
 --   local info = assert(require("treble.audio").inspect("track.flac"))
 --   print(info.format, info.duration, info.tags.title, info.hasPicture)
 local bit = require("bit")
+local ffi = require("ffi")
+local native = require("treble.native")
 local Tags = require("treble.tags")
 local Mp4 = require("treble.formats.mp4")
 
@@ -89,55 +91,21 @@ end
 local SAMPLE_OFFSETS = { 0, 1048576, 4194304 }
 local SAMPLE_BYTES = 16384
 
--- FNV-1a is 64 bits wide, which LuaJIT's `bit` library does not carry. Storing it as two
--- 32-bit halves keeps the byte loop on plain numbers; multiplying by the prime is then a
--- shift (the 2^40 term) and one small product rather than a boxed cdata per byte.
-local FNV_LO = 0x84222325
-local FNV_HI = 0xCBF29CE4
-local FNV_PRIME = 0x1B3
-local TWO32 = 4294967296
+ffi.cdef("void treble_hash(unsigned long long *hash, const char *data, size_t size);")
 
----@param lo number
----@param hi number
----@param byte number
----@return number lo
----@return number hi
-local function fnvByte(lo, hi, byte)
-	lo = bit.bxor(lo, byte) % TWO32
-	local product = lo * FNV_PRIME
+local hash = ffi.new("unsigned long long[1]")
+local number = ffi.new("uint8_t[8]")
 
-	return product % TWO32,
-		(hi * FNV_PRIME + math.floor(product / TWO32) + (lo * 256) % TWO32) % TWO32
-end
-
----@param lo number
----@param hi number
+--- Hashes a whole number as `bytes` bytes, the lowest first.
 ---@param value number
----@return number lo
----@return number hi
-local function fnvU32(lo, hi, value)
-	for _ = 1, 4 do
-		lo, hi = fnvByte(lo, hi, value % 256)
+---@param bytes number
+local function hashNumber(value, bytes)
+	for index = 0, bytes - 1 do
+		number[index] = value % 256
 		value = math.floor(value / 256)
 	end
 
-	return lo, hi
-end
-
---- Whole milliseconds, so a container's floating point duration does not move the hash.
----@param lo number
----@param hi number
----@param seconds number
----@return number lo
----@return number hi
-local function fnvSeconds(lo, hi, seconds)
-	local ms = math.floor(seconds * 1000 + 0.5)
-	for _ = 1, 8 do
-		lo, hi = fnvByte(lo, hi, ms % 256)
-		ms = math.floor(ms / 256)
-	end
-
-	return lo, hi
+	native.lib.treble_hash(hash, ffi.cast("const char *", number), bytes)
 end
 
 ---@param format string
@@ -145,22 +113,18 @@ end
 ---@param samples string[]
 ---@return string
 local function fingerprintOf(format, seconds, samples)
-	local lo, hi = FNV_LO, FNV_HI
-
-	for index = 1, #format do
-		lo, hi = fnvByte(lo, hi, format:byte(index))
-	end
-	lo, hi = fnvSeconds(lo, hi, seconds)
+	local lib = native.lib
+	hash[0] = 0xCBF29CE484222325ULL
+	lib.treble_hash(hash, format, #format)
+	-- Whole milliseconds, so a container's floating point duration does not move the hash.
+	hashNumber(math.floor(seconds * 1000 + 0.5), 8)
 
 	for _, sample in ipairs(samples) do
-		lo, hi = fnvU32(lo, hi, #sample)
-		for index = 1, #sample do
-			lo, hi = fnvByte(lo, hi, sample:byte(index))
-		end
+		hashNumber(#sample, 4)
+		lib.treble_hash(hash, sample, #sample)
 	end
 
-	return string.format("%04x%04x%04x%04x", math.floor(hi / 65536), hi % 65536,
-		math.floor(lo / 65536), lo % 65536)
+	return bit.tohex(hash[0], 16)
 end
 
 --- The same sample positions for a payload that sits in one run of the file.

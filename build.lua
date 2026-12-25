@@ -286,6 +286,7 @@ local EXPORTED = {
 	"treble_flac_sample_rate",
 	"treble_flac_seek",
 	"treble_flac_vendor",
+	"treble_hash",
 	"treble_mp3_channels",
 	"treble_mp3_close",
 	"treble_mp3_frame_count",

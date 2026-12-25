@@ -19,6 +19,8 @@ local oneShots = {}
 local function reap()
 	for i = #oneShots, 1, -1 do
 			local player = oneShots[i]
+			-- Only an update notices that the device has played past the end.
+			player:update()
 			if player:isFinished() then
 				player:close()
 				table.remove(oneShots, i)

@@ -31,7 +31,8 @@ local function aaudio()
 end
 
 local output = (
-	jit.os == "Linux" and (aaudio() or require("treble.raw.alsa"))
+	jit.arch == "wasm32" and require("treble.raw.web")
+	or jit.os == "Linux" and (aaudio() or require("treble.raw.alsa"))
 	or jit.os == "Windows" and require("treble.raw.wasapi")
 	or jit.os == "OSX" and require("treble.raw.coreaudio")
 	or error("Unsupported OS for audio playback: " .. jit.os)

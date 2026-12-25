@@ -163,3 +163,15 @@ void treble_mp3_close(void* handle)
 	free(mp3->tagData);
 	free(mp3);
 }
+
+/* FNV-1a of 64 bits: the audio samples a track is known by. */
+void treble_hash(unsigned long long* hash, const unsigned char* data, size_t size)
+{
+	unsigned long long value = *hash;
+
+	for (size_t at = 0; at < size; at++) {
+		value = (value ^ data[at]) * 0x100000001B3ull;
+	}
+
+	*hash = value;
+}

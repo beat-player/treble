@@ -11,6 +11,7 @@
 		"windows": ["treble.raw.wasapi"],
 		"macos": ["treble.raw.coreaudio"],
 		"ios": ["treble.raw.coreaudio"],
-		"android": ["treble.raw.aaudio"]
+		"android": ["treble.raw.aaudio"],
+		"web": ["treble.raw.web"]
 	}
 }

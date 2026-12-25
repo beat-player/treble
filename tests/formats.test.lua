@@ -231,6 +231,30 @@ test.it("decodes a whole flac file", function()
 	source:close()
 end)
 
+test.it("tells the end of a flac file from a broken one", function()
+	local path, content = fixture("tone.flac")
+	local out = ffi.new("int16_t[20000]")
+
+	local source = assert(Flac.fromPath(path))
+	test.equal(source:read(out, 20000), 11025)
+	local frames, err = source:read(out, 20000)
+	test.equal(frames, 0, "nothing is left")
+	test.equal(err, nil)
+	source:seek(11000)
+	test.equal(source:read(out, 20000), 25, "and it reads again after a seek")
+	source:close()
+
+	local half = assert(Flac.fromMemory(ffi.cast("const char*", content:ref()), math.floor(#content / 2)))
+	local read = 0
+	repeat
+		frames, err = half:read(out, 20000)
+		read = read + (frames or 0)
+	until frames == nil or frames == 0
+	test.truthy(read < 11025, "half of the file has fewer frames")
+	test.truthy(err, "and says so")
+	half:close()
+end)
+
 test.it("seeks into a flac file exactly", function()
 	local path = fixture("tone.flac")
 	local source = assert(Flac.fromPath(path))

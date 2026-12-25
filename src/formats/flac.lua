@@ -25,6 +25,7 @@ ffi.cdef([[
 ---@class treble.formats.FlacSource: treble.Source
 ---@field tags treble.Tags?
 ---@field private handle ffi.cdata*
+---@field private frame number # The next one to read
 local FlacSource = {}
 FlacSource.__index = FlacSource
 
@@ -65,6 +66,7 @@ function FlacSource.new(handle)
 		channels = lib.treble_flac_channels(handle),
 		sampleRate = lib.treble_flac_sample_rate(handle),
 		frameCount = tonumber(lib.treble_flac_frame_count(handle)),
+		frame = 0,
 	}, FlacSource)
 end
 
@@ -75,9 +77,12 @@ end
 function FlacSource:read(out, frames)
 	local read = tonumber(native.lib.treble_flac_read_s16(self.handle, out, frames))
 
-	if read == 0 and frames > 0 then
+	-- Nothing left is only a failure before the end.
+	if read == 0 and frames > 0 and self.frame < self.frameCount then
 		return nil, "Failed to decode FLAC data"
 	end
+
+	self.frame = self.frame + read
 
 	return read
 end
@@ -85,7 +90,13 @@ end
 ---@param frame number
 ---@return boolean
 function FlacSource:seek(frame)
-	return native.lib.treble_flac_seek(self.handle, frame) == 1
+	if native.lib.treble_flac_seek(self.handle, frame) ~= 1 then
+		return false
+	end
+
+	self.frame = frame
+
+	return true
 end
 
 function FlacSource:close()

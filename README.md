@@ -1,6 +1,6 @@
 # treble
 
-A cross platform playback audio library for LuaJIT.
+A cross platform playback audio library for LuaJIT, on desktops, phones and the web.
 
 ## Features
 
@@ -9,16 +9,32 @@ A cross platform playback audio library for LuaJIT.
 
 ## Backends
 
-| Backend   | Windows | Linux | macOS | Android |
-| --------- | ------- | ----- | ----- | ------- |
-| WASAPI    | ✅      | ❌    | ❌    | ❌      |
-| ALSA      | ❌      | ✅    | ❌    | ❌      |
-| CoreAudio | ❌      | ❌    | ✅    | ❌      |
-| AAudio    | ❌      | ❌    | ❌    | ✅      |
+| Backend   | Windows | Linux | macOS | Android | Web |
+| --------- | ------- | ----- | ----- | ------- | --- |
+| WASAPI    | ✅      | ❌    | ❌    | ❌      | ❌  |
+| ALSA      | ❌      | ✅    | ❌    | ❌      | ❌  |
+| CoreAudio | ❌      | ❌    | ✅    | ❌      | ❌  |
+| AAudio    | ❌      | ❌    | ❌    | ✅      | ❌  |
+| Web Audio | ❌      | ❌    | ❌    | ❌      | ✅  |
 
 Android playback uses AAudio, so it needs Android 8.0 (API 26) or newer. The
 backend is selected by the platform's feature flag, so an Android build contains
 AAudio alone and a desktop build contains just its own backend.
+
+### Web
+
+`lde compile --target web` needs no changes to a program, and all formats work.
+Three things are different in a browser:
+
+- It plays nothing until the user has clicked or pressed a key. What was played
+  before waits and starts then, and `player:position()` stands still until it does.
+- Files are read from the app: name them in the
+  [`web` section](https://lde.sh/docs/bundler/features/web) of `lde.json`.
+- `treble.play` decodes the whole sound at once, since it cannot wait for the device.
+  Use a `Player` for music.
+
+A `Player` goes on in a tab that is not shown, as long as the frame loop calls
+`player:update()`.
 
 ## Formats
 
