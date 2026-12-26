@@ -34,7 +34,8 @@ Three things are different in a browser:
   Use a `Player` for music.
 
 A `Player` goes on in a tab that is not shown, as long as the frame loop calls
-`player:update()`.
+`player:update()`. Both also work in a thread of [`threading`](https://github.com/lde-org/threading),
+where no slow frame can interrupt them.
 
 ## Formats
 
