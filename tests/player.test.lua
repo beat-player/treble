@@ -115,6 +115,29 @@ test.it("hands the frames over unchanged at full volume", function()
 	test.equal(created[1].written[99], 99)
 end)
 
+test.it("keeps the device fed when each update writes only part of what is staged", function()
+	-- A tenth of a second on the device, a fifth staged, and 75 ms between updates.
+	local create, created = factory({ capacity = 800 })
+	local player = Player.new({ stream = create, stagingSeconds = 0.2 })
+
+	player:enqueue(ramp({ frames = 12000 }))
+	player:play()
+	player:update()
+
+	local stream = created[1]
+	for step = 1, 15 do
+		test.truthy(stream.queued >= 600, "the device ran dry before update " .. step)
+		stream:play(600)
+		player:update()
+	end
+
+	local intact = true
+	for at = 0, stream.writtenFrames - 1 do
+		if stream.written[at] ~= at then intact = false end
+	end
+	test.truthy(intact, "every frame is written once and in order")
+end)
+
 test.it("scales frames by the volume", function()
 	local create, created = factory()
 	local player = Player.new({ stream = create})

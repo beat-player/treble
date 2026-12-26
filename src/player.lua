@@ -315,6 +315,28 @@ function Player:applyVolume(samples, count)
 		end
 end
 
+--- Moves what is still staged to the front of the buffer, so all of the free room is behind it.
+--- Without this a partly written buffer takes nothing more until it is empty, and the device
+--- gets whatever little was left in it.
+---@param channels number
+function Player:compact(channels)
+	local offset, left = self.stagedOffset, self.stagedFrames
+	self.stagedOffset = 0
+	if offset == 0 then
+		return
+	end
+
+	-- The two places overlap when more is left than was written, which ffi.copy does not allow:
+	-- pieces no longer than the distance they move never do.
+	local target = self.staging
+	while left > 0 do
+		local count = math.min(left, offset)
+		ffi.copy(target, target + offset * channels, count * channels * 2)
+		target = target + count * channels
+		left = left - count
+	end
+end
+
 --- Decodes ahead into the staging buffer. A source may give back fewer frames than
 --- asked for, and returns 0 once it is spent.
 function Player:fill()
@@ -324,18 +346,11 @@ function Player:fill()
 	end
 
 	local channels = track.source.channels
+	self:compact(channels)
 
 	while self.stagedFrames < self.stagingCapacity do
-		if self.stagedFrames == 0 then
-			self.stagedOffset = 0
-		end
-
-		local room = self.stagingCapacity - (self.stagedOffset + self.stagedFrames)
-		if room == 0 then
-			return
-		end
-
-		local samples = self.staging + (self.stagedOffset + self.stagedFrames) * channels
+		local room = self.stagingCapacity - self.stagedFrames
+		local samples = self.staging + self.stagedFrames * channels
 		local frames, err = track.source:read(samples, room)
 		if frames == nil then
 			-- The data behind this track went away. Report it and move on to the
