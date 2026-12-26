@@ -13,8 +13,9 @@ local AUDCLNT_SHAREMODE_SHARED = 0
 local AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM = 0x80000000
 local AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY = 0x08000000
 
--- The stream will hold a tenth of a second, in 100 nanosecond units.
-local BUFFER_DURATION = 1000000
+-- The stream will hold a fifth of a second, in 100 nanosecond units: a caller that sleeps between
+-- updates wakes late by up to a tick of the system timer, and this is all that plays until it does.
+local BUFFER_DURATION = 2000000
 
 local WAVE_FORMAT_PCM = 1
 
@@ -275,8 +276,10 @@ function Stream:setPaused(isPaused)
 	end
 end
 
---- Drops what the endpoint still holds, which is what a seek needs.
+--- Drops what the endpoint still holds, which is what a seek needs. A running client refuses to be
+--- reset, so it is stopped first.
 function Stream:flush()
+	self.client.lpVtbl.Stop(self.client)
 	self.client.lpVtbl.Reset(self.client)
 	self.client.lpVtbl.Start(self.client)
 end
