@@ -307,6 +307,25 @@ end
 ---@type string[]
 local objects = {}
 
+--- Compiles sources with one call, so that lde can compile several at the same time.
+---@param sources string[]
+---@param args string[]
+local function compileTogether(sources, args)
+	local invocation = {}
+	for index, arg in ipairs(args) do invocation[index] = arg end
+	for _, source in ipairs(sources) do invocation[#invocation + 1] = source end
+	build:cc(invocation)
+
+	-- Upstream trees can hold sources with the same base name (FDK-AAC's mdct.cpp and opus's mdct.c), so each
+	-- object gets a name of its own before the next ones come.
+	for _, source in ipairs(sources) do
+		local name = source:match("[^/]+$")
+		local object = string.format("%03d-%s.o", #objects + 1, name)
+		objects[#objects + 1] = object
+		build:move(name:gsub("%.%w+$", "") .. ".o", object)
+	end
+end
+
 --- Compiles sources relative to the output directory into objects next to them.
 ---@param sources string[]
 ---@param flags string[]
@@ -323,23 +342,18 @@ local function compile(sources, flags)
 		args[#args + 1] = flag
 	end
 
-	for _, source in ipairs(sources) do
-		-- Upstream trees can hold sources with the same base name (FDK-AAC's
-		-- mdct.cpp and opus's mdct.c), and a shared object name would make the
-		-- compiler overwrite one object with the other. Naming each object here
-		-- keeps them apart; -o only takes one source, so each gets its own run.
-		local object = string.format("%03d-%s.o", #objects + 1, source:match("[^/]+$"))
-		objects[#objects + 1] = object
-
-		local invocation = {}
-		for i = 1, #args do
-			invocation[i] = args[i]
+	-- Those which would write the same object do not go into one call.
+	local rest = sources
+	while #rest > 0 do
+		local now, later, isTaken = {}, {}, {}
+		for _, source in ipairs(rest) do
+			local name = source:match("([^/]+)%.%w+$")
+			local list = isTaken[name] and later or now
+			list[#list + 1] = source
+			isTaken[name] = true
 		end
-		invocation[#invocation + 1] = source
-		invocation[#invocation + 1] = "-o"
-		invocation[#invocation + 1] = object
-
-		build:cc(invocation)
+		compileTogether(now, args)
+		rest = later
 	end
 end
 
