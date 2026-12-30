@@ -7,6 +7,7 @@ local buffer = require("string.buffer")
 local fixture = require("tests.fixtures.wav")
 local Player = require("treble.player")
 local Wav = require("treble.formats.wav")
+local treble = require("treble")
 
 local Int16 = ffi.typeof("int16_t[1]")
 -- A machine with no ALSA at all, such as Android, or one without a null device,
@@ -171,4 +172,29 @@ test.skipIf(not canUseDevice)("seeks and resumes through the real backend", func
 	player:update()
 	test.equal(#errors, 0)
 	player:stop()
+end)
+
+test.skipIf(not canUseDevice)("records from the real backend without waiting", function()
+	local recorder = assert(treble.record({ device = "null", sampleRate = 16000, channels = 2 }))
+	test.equal(recorder.sampleRate, 16000)
+	test.equal(recorder.channels, 2)
+
+	-- The null device always has more, and it is silent.
+	local samples, frames = recorder:read()
+	test.equal(frames, 1600, "no more than a tenth of a second")
+	for index = 0, frames * 2 - 1 do
+		if samples[index] ~= 0 then error("not silent at " .. index) end
+	end
+
+	test.falsy(recorder:isBroken())
+	recorder:close()
+	recorder:close()
+	test.truthy(recorder:isBroken(), "nothing more comes after a close")
+	test.equal(select(2, recorder:read()), 0)
+end)
+
+test.it("says why it cannot record", function()
+	local recorder, err = treble.record({ device = "no such device" })
+	test.equal(recorder, nil)
+	test.truthy(err ~= nil and #err > 10)
 end)

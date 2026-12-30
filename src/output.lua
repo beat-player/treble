@@ -16,9 +16,17 @@
 ---@field isBroken (fun(self: treble.OutputStream): boolean)? # True when the stream must be closed and reopened
 ---@field close fun(self: treble.OutputStream)
 
---- The playback backend of the running platform.
+---@class treble.InputStream
+---@field sampleRate number
+---@field channels number
+---@field read fun(self: treble.InputStream, samples: ffi.cdata*, frames: number): number # What has been recorded, without waiting for more
+---@field isBroken fun(self: treble.InputStream): boolean # True when nothing more will come, as the device is gone
+---@field close fun(self: treble.InputStream)
+
+--- The audio backend of the running platform.
 ---@class treble.raw
 ---@field open fun(sampleRate: number, channels: number, device: string?): treble.OutputStream?, string?
+---@field openInput (fun(sampleRate: number, channels: number, device: string?): treble.InputStream?, string?)?
 
 --- AAudio, where this is an Android app: Android reports itself as Linux, so what tells them apart
 --- is the backend being bundled -- only an Android build has it -- and the device having the

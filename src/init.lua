@@ -1,16 +1,19 @@
 local audio = require("treble.audio")
 local Equalizer = require("treble.equalizer")
 local Player = require("treble.player")
+local Recorder = require("treble.recorder")
 
 ---@class treble
 ---@field Audio treble.audio
 ---@field Equalizer treble.Equalizer
 ---@field Player treble.Player
+---@field Recorder treble.Recorder
 local treble = {}
 
 treble.Audio = audio
 treble.Equalizer = Equalizer
 treble.Player = Player
+treble.Recorder = Recorder
 
 --- One shot players from treble.play, kept only until their sound has finished.
 ---@type treble.Player[]
@@ -53,6 +56,14 @@ function treble.play(item, volume)
 	oneShots[#oneShots + 1] = player
 
 	return player
+end
+
+--- Records from the microphone.
+---@param options treble.RecordOptions?
+---@return treble.Recorder? recorder
+---@return string? err
+function treble.record(options)
+	return Recorder.new(options)
 end
 
 --- Releases the device of any one shot sound that has finished. Worth calling once

@@ -1,10 +1,11 @@
 # treble
 
-A cross platform playback audio library for LuaJIT, on desktops, phones and the web.
+A cross platform audio library for LuaJIT, on desktops, phones and the web.
 
 ## Features
 
 - Audio Playback
+- Recording
 - Metadata Parsing
 
 ## Backends
@@ -93,6 +94,32 @@ player, closes the output instead: the source stays at the exact position the
 device had played to, and `play()` opens the device again from there. A paused app
 that calls `suspend()` therefore lets the audio device sleep. `latency()` reports
 the device delay in frames, as the last `update()` read it.
+
+## Recording
+
+```lua
+local recorder = assert(treble.record({ sampleRate = 16000 }))
+
+-- From time to time, at least five times a second:
+repeat
+	local samples, frames = recorder:read() -- int16_t*, at most a tenth of a second
+	-- use samples[0] to samples[frames * recorder.channels - 1] before the next read
+until frames == 0
+
+recorder:close()
+```
+
+`read` never waits. `channels` is 1 unless you ask for more, `sampleRate` is 48000, and the system
+converts if the device has other ones. `device` is an ALSA name on Linux, an endpoint id on Windows and
+the UID of a device on macOS.
+
+Sound is lost if `read` comes too late. `recorder:isBroken()` is true once nothing more will come, for
+example because the device was unplugged. Where a sound server like PipeWire is in between, it may go
+on with another device, or with silence.
+
+This works on Linux, Windows and macOS. Windows and macOS may be set to refuse programs the microphone:
+macOS asks the user, and gives silence instead of an error until it is allowed. An app on macOS needs
+`NSMicrophoneUsageDescription` in its `Info.plist`.
 
 ## Equalizer
 

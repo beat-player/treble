@@ -1,4 +1,4 @@
--- macOS and iOS output through CoreAudio, by way of the AudioUnit shim in src/native.
+-- macOS and iOS output through CoreAudio, and input on macOS, by way of the AudioUnit shim in src/native.
 --
 -- The render callback runs on the audio thread and only touches the shim's ring
 -- buffer, so this side stays a push model like the other backends: ask how much
@@ -20,10 +20,16 @@ ffi.cdef([[
 	void treble_core_flush(void *handle);
 	void treble_core_close(void *handle);
 	int treble_core_poll(void *handle);
+
+	void *treble_input_open(double sampleRate, unsigned int channels, const char *device, int *error);
+	unsigned int treble_input_read(void *handle, short *samples, unsigned int frames);
+	int treble_input_is_dead(void *handle);
+	void treble_input_close(void *handle);
 ]])
 
 ---@class treble.raw.coreaudio
 ---@field open fun(sampleRate: number, channels: number, device: string?): treble.OutputStream?, string?
+---@field openInput fun(sampleRate: number, channels: number, device: string?): treble.InputStream?, string?
 local coreaudio = {}
 
 ---@class treble.raw.coreaudio.Stream: treble.OutputStream
@@ -128,6 +134,55 @@ function coreaudio.open(sampleRate, channels, device)
 	}, Stream)
 
 	return stream
+end
+
+---@class treble.raw.coreaudio.Input: treble.InputStream
+---@field sampleRate number
+---@field channels number
+---@field private handle ffi.cdata*?
+local Input = {}
+Input.__index = Input
+
+---@param samples ffi.cdata*
+---@param frames number
+function Input:read(samples, frames)
+	local handle = self.handle
+	if handle == nil then
+		return 0
+	end
+
+	return native.lib.treble_input_read(handle, samples, frames)
+end
+
+function Input:isBroken()
+	local handle = self.handle
+	return handle == nil or native.lib.treble_input_is_dead(handle) ~= 0
+end
+
+function Input:close()
+	if self.handle ~= nil then
+		native.lib.treble_input_close(self.handle)
+		self.handle = nil
+	end
+end
+
+---@param sampleRate number
+---@param channels number
+---@param device string? # The UID of a device, or the default one
+---@return treble.raw.coreaudio.Input? stream
+---@return string? err
+function coreaudio.openInput(sampleRate, channels, device)
+	if jit.ios == true then
+		return nil, "Recording is not supported on iOS yet"
+	end
+
+	local err = ffi.new("int[1]")
+	local handle = native.lib.treble_input_open(sampleRate, channels, device, err)
+	if handle == nil then
+		return nil, "Failed to record from the audio device: " .. err[0]
+	end
+
+	return setmetatable({ handle = handle, sampleRate = sampleRate, channels = channels }, Input)
 end
 
 return coreaudio

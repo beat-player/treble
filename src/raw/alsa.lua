@@ -1,4 +1,4 @@
--- ALSA output for the player.
+-- ALSA output for the player, and input for the recorder.
 --
 -- One stream stays open for as long as the player has something to play, and the
 -- player only ever writes what snd_pcm_avail_update reports as writable, so the
@@ -27,6 +27,8 @@ ffi.cdef([[
 	int snd_pcm_drop(snd_pcm_t *pcm);
 	int snd_pcm_drain(snd_pcm_t *pcm);
 	int snd_pcm_prepare(snd_pcm_t *pcm);
+	int snd_pcm_start(snd_pcm_t *pcm);
+	snd_pcm_sframes_t snd_pcm_readi(snd_pcm_t *pcm, void *buffer, unsigned long size);
 	int snd_pcm_state(snd_pcm_t *pcm);
 	const char *snd_strerror(int errnum);
 ]])
@@ -51,12 +53,15 @@ end
 
 ---@class treble.raw.alsa
 ---@field open fun(sampleRate: number, channels: number, device: string?): treble.OutputStream?, string?
+---@field openInput fun(sampleRate: number, channels: number, device: string?): treble.InputStream?, string?
 local alsa = {}
 
 local DEVICE = "default"
 
 local SND_PCM_STREAM_PLAYBACK = 0
+local SND_PCM_STREAM_CAPTURE = 1
 local SND_PCM_BLOCKING = 0
+local SND_PCM_NONBLOCK = 1
 local SND_PCM_FORMAT_S16_LE = 2
 local SND_PCM_ACCESS_RW_INTERLEAVED = 3
 local SOFT_RESAMPLE = 1
@@ -68,6 +73,14 @@ local SND_PCM_STATE_PAUSED = 6
 -- Long enough that a busy frame does not starve the device, short enough that a
 -- seek does not have a quarter second of stale audio to throw away.
 local DEVICE_LATENCY_US = 150000
+
+-- How late a recorder may read without losing anything.
+local INPUT_LATENCY_US = 400000
+
+-- Nothing was recorded yet, and too much was: the reader came too late, or the system slept.
+local EAGAIN = -11
+local EPIPE = -32
+local ESTRPIPE = -86
 
 local PcmHandle = ffi.typeof("snd_pcm_t*[1]")
 local DelayPointer = ffi.typeof("snd_pcm_sframes_t[1]")
@@ -159,19 +172,67 @@ function Stream:close()
 	end
 end
 
+---@class treble.raw.alsa.Input: treble.InputStream
+---@field sampleRate number
+---@field channels number
+---@field private pcm treble.ffi.pcm?
+---@field private library ffi.namespace*
+---@field private broken boolean
+local Input = {}
+Input.__index = Input
+
+---@param samples ffi.cdata*
+---@param frames number
+function Input:read(samples, frames)
+	local pcm = self.pcm
+	if pcm == nil or self.broken then
+		return 0
+	end
+
+	local count = tonumber(self.library.snd_pcm_readi(pcm, samples, frames)) --[[@as number]]
+	if count >= 0 then
+		return count
+	end
+
+	if count == EPIPE or count == ESTRPIPE then
+		-- What was recorded is lost, and it only goes on after a new start.
+		self.broken = self.library.snd_pcm_prepare(pcm) < 0 or self.library.snd_pcm_start(pcm) < 0
+	elseif count ~= EAGAIN then
+		self.broken = true
+	end
+
+	return 0
+end
+
+function Input:isBroken()
+	return self.broken
+end
+
+function Input:close()
+	if self.pcm ~= nil then
+		self.library.snd_pcm_close(self.pcm)
+		self.pcm = nil
+	end
+	self.broken = true
+end
+
+--- Opens a device in the format the caller wants. ALSA converts it, if it has to.
+---@param direction number
+---@param mode number
+---@param latency number # In microseconds
 ---@param sampleRate number
 ---@param channels number
----@param device string? # An ALSA device name, such as "hw:1,0", or the default
----@return treble.raw.alsa.Stream? stream
----@return string? err
-function alsa.open(sampleRate, channels, device)
+---@param device string?
+---@return treble.ffi.pcm? pcm
+---@return string|ffi.namespace* errOrLibrary
+local function openPcm(direction, mode, latency, sampleRate, channels, device)
 	local lib = asound
 	if lib == nil then
 		return nil, "ALSA is not available on this system"
 	end
 
 	local handle = PcmHandle()
-	local err = lib.snd_pcm_open(handle, device or DEVICE, SND_PCM_STREAM_PLAYBACK, SND_PCM_BLOCKING)
+	local err = lib.snd_pcm_open(handle, device or DEVICE, direction, mode)
 	if err < 0 then
 		return nil, "Failed to open the PCM device: " .. ffi.string(lib.snd_strerror(err))
 	end
@@ -187,15 +248,51 @@ function alsa.open(sampleRate, channels, device)
 		channels,
 		sampleRate,
 		SOFT_RESAMPLE,
-		DEVICE_LATENCY_US
+		latency
 	)
 	if err < 0 then
 		lib.snd_pcm_close(pcm)
 		return nil, "Failed to set the PCM parameters: " .. ffi.string(lib.snd_strerror(err))
 	end
 
-	local stream = setmetatable({ pcm = pcm, library = lib, sampleRate = sampleRate, channels = channels }, Stream)
-	return stream
+	return pcm, lib
+end
+
+---@param sampleRate number
+---@param channels number
+---@param device string? # An ALSA device name, such as "hw:1,0", or the default
+---@return treble.raw.alsa.Stream? stream
+---@return string? err
+function alsa.open(sampleRate, channels, device)
+	local pcm, lib = openPcm(SND_PCM_STREAM_PLAYBACK, SND_PCM_BLOCKING, DEVICE_LATENCY_US, sampleRate, channels, device)
+	if pcm == nil then
+		return nil, lib --[[@as string]]
+	end
+
+	return setmetatable({ pcm = pcm, library = lib, sampleRate = sampleRate, channels = channels }, Stream)
+end
+
+---@param sampleRate number
+---@param channels number
+---@param device string? # An ALSA device name, such as "hw:1,0", or the default
+---@return treble.raw.alsa.Input? stream
+---@return string? err
+function alsa.openInput(sampleRate, channels, device)
+	local pcm, lib = openPcm(SND_PCM_STREAM_CAPTURE, SND_PCM_NONBLOCK, INPUT_LATENCY_US, sampleRate, channels, device)
+	if pcm == nil then
+		return nil, lib --[[@as string]]
+	end
+	---@cast lib ffi.namespace*
+
+	local err = lib.snd_pcm_start(pcm)
+	if err < 0 then
+		lib.snd_pcm_close(pcm)
+		return nil, "Failed to start recording: " .. ffi.string(lib.snd_strerror(err))
+	end
+
+	return setmetatable({
+		pcm = pcm, library = lib, sampleRate = sampleRate, channels = channels, broken = false,
+	}, Input)
 end
 
 return alsa

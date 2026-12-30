@@ -1,9 +1,10 @@
--- Windows output through WASAPI, in shared mode.
+-- Windows output and input through WASAPI, in shared mode.
 --
 -- Shared mode normally insists on the mix format of the endpoint. Asking for
 -- AUTOCONVERTPCM instead lets the client be fed this library's own format - signed
 -- 16 bit at whatever rate and channel count the track uses - and Windows converts
 -- it, which is the same arrangement the ALSA backend gets from soft resampling.
+local bit = require("bit")
 local ffi = require("ffi")
 
 local CLSCTX_ALL = 23
@@ -17,10 +18,17 @@ local AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY = 0x08000000
 -- updates wakes late by up to a tick of the system timer, and this is all that plays until it does.
 local BUFFER_DURATION = 2000000
 
+-- How late a recorder may read without losing anything, in the same units.
+local INPUT_BUFFER_DURATION = 5000000
+
 local WAVE_FORMAT_PCM = 1
 
--- eRender, eConsole
-local DEVICE_FLOW = 0
+-- A recorded packet without samples: it stands for silence.
+local BUFFERFLAGS_SILENT = 2
+
+-- eRender, eCapture, eConsole
+local FLOW_RENDER = 0
+local FLOW_CAPTURE = 1
 local DEVICE_ROLE = 0
 
 ffi.cdef([[
@@ -55,6 +63,7 @@ ffi.cdef([[
 	typedef struct IMMDevice IMMDevice;
 	typedef struct IAudioClient IAudioClient;
 	typedef struct IAudioRenderClient IAudioRenderClient;
+	typedef struct IAudioCaptureClient IAudioCaptureClient;
 
 	struct IMMDeviceEnumerator {
 		struct {
@@ -109,6 +118,17 @@ ffi.cdef([[
 			ULONG (*Release)(IAudioRenderClient*);
 			HRESULT (*GetBuffer)(IAudioRenderClient*, UINT32, uint8_t**);
 			HRESULT (*ReleaseBuffer)(IAudioRenderClient*, UINT32, DWORD);
+		} *lpVtbl;
+	};
+
+	struct IAudioCaptureClient {
+		struct {
+			HRESULT (*QueryInterface)(IAudioCaptureClient*, const IID*, void**);
+			ULONG (*AddRef)(IAudioCaptureClient*);
+			ULONG (*Release)(IAudioCaptureClient*);
+			HRESULT (*GetBuffer)(IAudioCaptureClient*, uint8_t**, UINT32*, DWORD*, uint64_t*, uint64_t*);
+			HRESULT (*ReleaseBuffer)(IAudioCaptureClient*, UINT32);
+			HRESULT (*GetNextPacketSize)(IAudioCaptureClient*, UINT32*);
 		} *lpVtbl;
 	};
 
@@ -177,9 +197,11 @@ local CLSID_MMDeviceEnumerator = guid(0xBCDE0395, 0xE52F, 0x467C, 0x8E, 0x3D, 0x
 local IID_IMMDeviceEnumerator = guid(0xA95664D2, 0x9614, 0x4F35, 0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6)
 local IID_IAudioClient = guid(0x1CB9AD4C, 0xDBFA, 0x4C32, 0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2)
 local IID_IAudioRenderClient = guid(0xF294ACFC, 0x3146, 0x4483, 0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2)
+local IID_IAudioCaptureClient = guid(0xC8ADBD64, 0xE71E, 0x48A0, 0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17)
 
 ---@class treble.raw.wasapi
 ---@field open fun(sampleRate: number, channels: number, device: string?): treble.OutputStream?, string?
+---@field openInput fun(sampleRate: number, channels: number, device: string?): treble.InputStream?, string?
 local wasapi = {}
 
 local isInitialised = false
@@ -204,7 +226,7 @@ end
 ---@param result number
 ---@return string
 local function hresult(result)
-	return string.format("0x%08X", result)
+	return "0x" .. bit.tohex(result, -8)
 end
 
 ---@class treble.raw.wasapi.Stream: treble.OutputStream
@@ -311,17 +333,18 @@ function Stream:close()
 	end
 end
 
---- Selects the endpoint to render to. An id from IMMDevice::GetId picks that
+--- Selects the endpoint to play to or to record from. An id from IMMDevice::GetId picks that
 --- device, anything else takes the default.
 ---@param enumerator treble.ffi.comInterface
+---@param flow number
 ---@param device string?
 ---@return treble.ffi.comInterface? endpoint
 ---@return string? err
-local function openEndpoint(enumerator, device)
+local function openEndpoint(enumerator, flow, device)
 	local target = ffi.new("IMMDevice*[1]")
 
 	if device == nil or device == "" then
-		local result = enumerator.lpVtbl.GetDefaultAudioEndpoint(enumerator, DEVICE_FLOW, DEVICE_ROLE, target)
+		local result = enumerator.lpVtbl.GetDefaultAudioEndpoint(enumerator, flow, DEVICE_ROLE, target)
 		if result < 0 then
 			return nil, "Failed to find a default audio device: " .. hresult(result)
 		end
@@ -342,12 +365,15 @@ local function openEndpoint(enumerator, device)
 	return target[0]
 end
 
+--- A client of an endpoint, which takes or gives signed 16 bit samples.
+---@param flow number
+---@param duration number
 ---@param sampleRate number
 ---@param channels number
 ---@param device string?
----@return treble.raw.wasapi.Stream? stream
+---@return treble.ffi.comInterface? client
 ---@return string? err
-function wasapi.open(sampleRate, channels, device)
+local function openClient(flow, duration, sampleRate, channels, device)
 	local err = initialise()
 	if err ~= nil then
 		return nil, err
@@ -361,7 +387,7 @@ function wasapi.open(sampleRate, channels, device)
 		return nil, "Failed to reach the audio devices: " .. hresult(result)
 	end
 
-	local endpoint, endpointErr = openEndpoint(enumerator[0], device)
+	local endpoint, endpointErr = openEndpoint(enumerator[0], flow, device)
 	enumerator[0].lpVtbl.Release(enumerator[0])
 
 	if endpoint == nil then
@@ -392,7 +418,7 @@ function wasapi.open(sampleRate, channels, device)
 		client[0],
 		AUDCLNT_SHAREMODE_SHARED,
 		AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM + AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-		BUFFER_DURATION,
+		duration,
 		0,
 		format,
 		nil
@@ -402,27 +428,41 @@ function wasapi.open(sampleRate, channels, device)
 		return nil, "Failed to configure the audio client: " .. hresult(result)
 	end
 
+	return client[0]
+end
+
+---@param sampleRate number
+---@param channels number
+---@param device string?
+---@return treble.raw.wasapi.Stream? stream
+---@return string? err
+function wasapi.open(sampleRate, channels, device)
+	local client, err = openClient(FLOW_RENDER, BUFFER_DURATION, sampleRate, channels, device)
+	if client == nil then
+		return nil, err
+	end
+
 	---@type treble.ffi.comInterface[]
 	local render = ffi.new("IAudioRenderClient*[1]")
-	result = client[0].lpVtbl.GetService(client[0], IID_IAudioRenderClient, ffi.cast("void**", render))
+	local result = client.lpVtbl.GetService(client, IID_IAudioRenderClient, ffi.cast("void**", render))
 	if result < 0 then
-		client[0].lpVtbl.Release(client[0])
+		client.lpVtbl.Release(client)
 		return nil, "Failed to reach the audio renderer: " .. hresult(result)
 	end
 
 	local size = ffi.new("UINT32[1]")
-	result = client[0].lpVtbl.GetBufferSize(client[0], size)
+	result = client.lpVtbl.GetBufferSize(client, size)
 	if result < 0 then
 		render[0].lpVtbl.Release(render[0])
-		client[0].lpVtbl.Release(client[0])
+		client.lpVtbl.Release(client)
 		return nil, "Failed to size the audio buffer: " .. hresult(result)
 	end
 
-	client[0].lpVtbl.Start(client[0])
+	client.lpVtbl.Start(client)
 
 	---@type treble.raw.wasapi.Stream
 	local stream = setmetatable({
-		client = client[0],
+		client = client,
 		render = render[0],
 		bufferFrames = size[0],
 		sampleRate = sampleRate,
@@ -431,6 +471,135 @@ function wasapi.open(sampleRate, channels, device)
 	}, Stream)
 
 	return stream
+end
+
+---@class treble.raw.wasapi.Input: treble.InputStream
+---@field sampleRate number
+---@field channels number
+---@field private client treble.ffi.comInterface?
+---@field private capture treble.ffi.comInterface?
+---@field private broken boolean
+---@field private rest ffi.cdata* # Of a packet which the last reader had no room for
+---@field private restSize number # What `rest` has room for, in frames
+---@field private restAt number
+---@field private restFrames number
+---@field private data ffi.cdata*
+---@field private count ffi.cdata*
+---@field private flags ffi.cdata*
+local Input = {}
+Input.__index = Input
+
+---@param samples ffi.cdata*
+---@param frames number
+function Input:read(samples, frames)
+	local capture = self.capture
+	if capture == nil or self.broken then
+		return 0
+	end
+
+	local frameBytes = self.channels * 2
+	local out = ffi.cast("uint8_t*", samples)
+	local done = math.min(self.restFrames, frames)
+	if done > 0 then
+		ffi.copy(out, self.rest + self.restAt * frameBytes, done * frameBytes)
+		self.restAt = self.restAt + done
+		self.restFrames = self.restFrames - done
+	end
+
+	while done < frames do
+		-- A packet can only be taken as a whole.
+		local result = capture.lpVtbl.GetBuffer(capture, self.data, self.count, self.flags, nil, nil)
+		if result < 0 then
+			self.broken = true
+			break
+		end
+		local count = self.count[0]
+		if count == 0 then
+			break
+		end
+
+		local fits = math.min(count, frames - done)
+		local left = count - fits
+		if left > self.restSize then
+			self.rest, self.restSize = ffi.new("uint8_t[?]", left * frameBytes), left
+		end
+		if bit.band(self.flags[0], BUFFERFLAGS_SILENT) ~= 0 then
+			ffi.fill(out + done * frameBytes, fits * frameBytes)
+			if left > 0 then ffi.fill(self.rest, left * frameBytes) end
+		else
+			ffi.copy(out + done * frameBytes, self.data[0], fits * frameBytes)
+			if left > 0 then ffi.copy(self.rest, self.data[0] + fits * frameBytes, left * frameBytes) end
+		end
+		self.restAt, self.restFrames = 0, left
+		done = done + fits
+
+		if capture.lpVtbl.ReleaseBuffer(capture, count) < 0 then
+			self.broken = true
+			break
+		end
+	end
+
+	return done
+end
+
+function Input:isBroken()
+	return self.broken
+end
+
+function Input:close()
+	if self.capture ~= nil then
+		self.capture.lpVtbl.Release(self.capture)
+		self.capture = nil
+	end
+
+	if self.client ~= nil then
+		self.client.lpVtbl.Stop(self.client)
+		self.client.lpVtbl.Release(self.client)
+		self.client = nil
+	end
+	self.broken = true
+end
+
+---@param sampleRate number
+---@param channels number
+---@param device string?
+---@return treble.raw.wasapi.Input? stream
+---@return string? err
+function wasapi.openInput(sampleRate, channels, device)
+	local client, err = openClient(FLOW_CAPTURE, INPUT_BUFFER_DURATION, sampleRate, channels, device)
+	if client == nil then
+		return nil, err
+	end
+
+	---@type treble.ffi.comInterface[]
+	local capture = ffi.new("IAudioCaptureClient*[1]")
+	local result = client.lpVtbl.GetService(client, IID_IAudioCaptureClient, ffi.cast("void**", capture))
+	if result < 0 then
+		client.lpVtbl.Release(client)
+		return nil, "Failed to reach the recorder of the device: " .. hresult(result)
+	end
+
+	result = client.lpVtbl.Start(client)
+	if result < 0 then
+		capture[0].lpVtbl.Release(capture[0])
+		client.lpVtbl.Release(client)
+		return nil, "Failed to start recording: " .. hresult(result)
+	end
+
+	return setmetatable({
+		client = client,
+		capture = capture[0],
+		sampleRate = sampleRate,
+		channels = channels,
+		broken = false,
+		rest = ffi.new("uint8_t[?]", 1),
+		restSize = 0,
+		restAt = 0,
+		restFrames = 0,
+		data = ffi.new("uint8_t*[1]"),
+		count = ffi.new("UINT32[1]"),
+		flags = ffi.new("DWORD[1]"),
+	}, Input)
 end
 
 return wasapi

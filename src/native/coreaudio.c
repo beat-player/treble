@@ -21,6 +21,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* Asking for this instead of a device id renders without hardware. */
 #define TREBLE_CORE_NO_DEVICE 0xFFFFFFFFu
@@ -676,3 +677,195 @@ int treble_core_poll(void* handle)
 	return 0;
 #endif
 }
+
+#if !TARGET_OS_IPHONE
+/* Recording. An AudioQueue converts to the format that was asked for, and calls
+ * back on a thread of its own, which puts the samples into a ring for Lua. */
+
+#define TREBLE_INPUT_BUFFERS 4
+#define TREBLE_INPUT_SILENT_NS 1000000000ull
+
+typedef struct treble_input {
+	AudioQueueRef queue;
+	unsigned int channels;
+	unsigned int capacityFrames;
+	short* ring;
+	_Atomic uint32_t writeIndex;
+	_Atomic uint32_t readIndex;
+	_Atomic int isClosing;
+	_Atomic uint64_t calledAt; /* 0 before the first samples. */
+} treble_input;
+
+static void treble_input_callback(
+	void* userData,
+	AudioQueueRef queue,
+	AudioQueueBufferRef buffer,
+	const AudioTimeStamp* start,
+	UInt32 packets,
+	const AudioStreamPacketDescription* descriptions)
+{
+	treble_input* input = userData;
+	uint32_t frames = buffer->mAudioDataByteSize / (input->channels * sizeof(short));
+	uint32_t write = input->writeIndex;
+	uint32_t room = input->capacityFrames - (write - input->readIndex);
+	const short* samples = buffer->mAudioData;
+	uint32_t index;
+
+	(void)start;
+	(void)packets;
+	(void)descriptions;
+
+	input->calledAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+
+	if (frames > room) {
+		/* The reader is late. What is new gets lost. */
+		frames = room;
+	}
+
+	for (index = 0; index < frames; index++) {
+		uint32_t slot = (write + index) % input->capacityFrames;
+
+		memcpy(input->ring + (size_t)slot * input->channels,
+			samples + (size_t)index * input->channels,
+			input->channels * sizeof(short));
+	}
+
+	input->writeIndex = write + frames;
+
+	if (!input->isClosing) {
+		AudioQueueEnqueueBuffer(queue, buffer, 0, NULL);
+	}
+}
+
+void treble_input_close(void* handle)
+{
+	treble_input* input = handle;
+	if (input == NULL) {
+		return;
+	}
+
+	input->isClosing = 1;
+	if (input->queue != NULL) {
+		/* Waits for the callback. */
+		AudioQueueStop(input->queue, true);
+		AudioQueueDispose(input->queue, true);
+	}
+
+	free(input->ring);
+	free(input);
+}
+
+/* Records from the device with this UID, or from the default one. */
+void* treble_input_open(double sampleRate, unsigned int channels, const char* device, int* error)
+{
+	treble_input* input = calloc(1, sizeof(treble_input));
+	AudioStreamBasicDescription format;
+	UInt32 bytes;
+	int index;
+
+	*error = -1;
+	if (input == NULL || channels == 0) {
+		free(input);
+		return NULL;
+	}
+
+	/* A power of two, as the indexes wrap around, and more than half a second. */
+	input->capacityFrames = 1u << 12;
+	while (input->capacityFrames < sampleRate / 2) {
+		input->capacityFrames <<= 1;
+	}
+	input->channels = channels;
+	input->ring = calloc((size_t)input->capacityFrames * channels, sizeof(short));
+	if (input->ring == NULL) {
+		free(input);
+		return NULL;
+	}
+
+	memset(&format, 0, sizeof(format));
+	format.mSampleRate = sampleRate;
+	format.mFormatID = kAudioFormatLinearPCM;
+	format.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+	format.mFramesPerPacket = 1;
+	format.mChannelsPerFrame = channels;
+	format.mBitsPerChannel = 16;
+	format.mBytesPerFrame = channels * sizeof(short);
+	format.mBytesPerPacket = channels * sizeof(short);
+
+	*error = AudioQueueNewInput(&format, treble_input_callback, input, NULL, NULL, 0, &input->queue);
+	if (*error != noErr) {
+		treble_input_close(input);
+		return NULL;
+	}
+
+	if (device != NULL) {
+		CFStringRef uid = CFStringCreateWithCString(NULL, device, kCFStringEncodingUTF8);
+
+		*error = uid == NULL ? -1
+			: AudioQueueSetProperty(input->queue, kAudioQueueProperty_CurrentDevice, &uid, sizeof(uid));
+		if (uid != NULL) {
+			CFRelease(uid);
+		}
+		if (*error != noErr) {
+			treble_input_close(input);
+			return NULL;
+		}
+	}
+
+	/* A thirtieth of a second in each. */
+	bytes = (UInt32)(sampleRate / 30) * channels * sizeof(short);
+	for (index = 0; index < TREBLE_INPUT_BUFFERS; index++) {
+		AudioQueueBufferRef buffer;
+
+		*error = AudioQueueAllocateBuffer(input->queue, bytes, &buffer);
+		if (*error == noErr) {
+			*error = AudioQueueEnqueueBuffer(input->queue, buffer, 0, NULL);
+		}
+		if (*error != noErr) {
+			treble_input_close(input);
+			return NULL;
+		}
+	}
+
+	*error = AudioQueueStart(input->queue, NULL);
+	if (*error != noErr) {
+		treble_input_close(input);
+		return NULL;
+	}
+
+	return input;
+}
+
+unsigned int treble_input_read(void* handle, short* samples, unsigned int frames)
+{
+	treble_input* input = handle;
+	uint32_t read = input->readIndex;
+	uint32_t available = input->writeIndex - read;
+	unsigned int index;
+
+	if (frames > available) {
+		frames = available;
+	}
+
+	for (index = 0; index < frames; index++) {
+		uint32_t slot = (read + index) % input->capacityFrames;
+
+		memcpy(samples + (size_t)index * input->channels,
+			input->ring + (size_t)slot * input->channels,
+			input->channels * sizeof(short));
+	}
+
+	input->readIndex = read + frames;
+
+	return frames;
+}
+
+/* Whether samples stopped coming, which are never late while there is a device. The
+ * queue says that it still runs. */
+int treble_input_is_dead(void* handle)
+{
+	const treble_input* input = handle;
+	uint64_t calledAt = input->calledAt;
+
+	return calledAt != 0 && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - calledAt > TREBLE_INPUT_SILENT_NS;
+}
+#endif
