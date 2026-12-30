@@ -41,6 +41,8 @@ ffi.cdef([[
 		int32_t numFrames,
 		int64_t timeoutNanoseconds
 	);
+	int32_t AAudioStream_read(AAudioStream *stream, void *buffer, int32_t numFrames, int64_t timeoutNanoseconds);
+	void AAudioStreamBuilder_setInputPreset(AAudioStreamBuilder *builder, int32_t inputPreset);
 	int32_t AAudioStream_getBufferCapacityInFrames(AAudioStream *stream);
 	int32_t AAudioStream_setBufferSizeInFrames(AAudioStream *stream, int32_t numFrames);
 	int32_t AAudioStream_getFramesPerBurst(AAudioStream *stream);
@@ -76,6 +78,8 @@ ffi.cdef([[
 ---@field AAudioStream_getState fun(stream: ffi.cdata*): number
 ---@field AAudioStream_waitForStateChange fun(stream: ffi.cdata*, inputState: number, nextState: ffi.cdata*, timeoutNanoseconds: number): number
 ---@field AAudioStream_write fun(stream: ffi.cdata*, buffer: ffi.cdata*, numFrames: number, timeoutNanoseconds: number): number
+---@field AAudioStream_read fun(stream: ffi.cdata*, buffer: ffi.cdata*, numFrames: number, timeoutNanoseconds: number): number
+---@field AAudioStreamBuilder_setInputPreset fun(builder: ffi.cdata*, inputPreset: number)
 ---@field AAudioStream_getBufferCapacityInFrames fun(stream: ffi.cdata*): number
 ---@field AAudioStream_setBufferSizeInFrames fun(stream: ffi.cdata*, numFrames: number): number
 ---@field AAudioStream_getFramesPerBurst fun(stream: ffi.cdata*): number
@@ -102,6 +106,8 @@ end
 
 ---@class treble.raw.aaudio
 ---@field open fun(sampleRate: number, channels: number, device: string?): treble.OutputStream?, string?
+---@field openInput fun(sampleRate: number, channels: number, device: string?, isVoice: boolean?): treble.InputStream?, string?
+---@field openInputWith fun(library: treble.raw.aaudio.Library?, sampleRate: number, channels: number, device: string?, isVoice: boolean?): treble.InputStream?, string?
 ---@field openWith fun(library: treble.raw.aaudio.Library?, sampleRate: number, channels: number, device: string?): treble.raw.aaudio.Stream?, string?
 local lib = {}
 
@@ -112,6 +118,10 @@ function lib.available()
 end
 
 local DIRECTION_OUTPUT = 0
+local DIRECTION_INPUT = 1
+
+-- The one for calls, which takes out what comes from the speaker. Android 9 and later.
+local INPUT_PRESET_VOICE_COMMUNICATION = 7
 
 local SHARING_MODE_SHARED = 1
 
@@ -734,6 +744,93 @@ function lib.openWith(library, sampleRate, channels, device)
 	}, Stream)
 
 	return stream
+end
+
+--- How late a recorder may read without losing anything.
+local INPUT_LATENCY_SECONDS = 0.4
+
+---@class treble.raw.aaudio.Input: treble.InputStream
+---@field private handle ffi.cdata*?
+---@field private library treble.raw.aaudio.Library
+---@field private broken boolean
+local Input = {}
+Input.__index = Input
+
+---@param samples ffi.cdata*
+---@param frames number
+---@return number frames
+function Input:read(samples, frames)
+	if self.broken or self.handle == nil then return 0 end
+	local count = self.library.AAudioStream_read(self.handle, samples, frames, 0)
+	if count >= 0 then return count end
+	if count ~= ERROR_TIMEOUT and count ~= ERROR_WOULD_BLOCK then self.broken = true end
+	return 0
+end
+
+function Input:isBroken()
+	if self.handle == nil then return true end
+	if not self.broken then self.broken = isFatalState(self.library.AAudioStream_getState(self.handle)) end
+	return self.broken
+end
+
+function Input:close()
+	if self.handle ~= nil then self.library.AAudioStream_close(self.handle) end
+	self.handle = nil
+end
+
+--- The app needs the permission `android.permission.RECORD_AUDIO`, in its manifest and from the user.
+---@param library treble.raw.aaudio.Library?
+---@param sampleRate number
+---@param channels number
+---@param device string? # An AAudio device id as text, or the default input
+---@param isVoice boolean?
+---@return treble.raw.aaudio.Input? stream
+---@return string? err
+function lib.openInputWith(library, sampleRate, channels, device, isVoice)
+	if library == nil then return nil, "AAudio is not available on this device (Android 8.0 or newer is required)" end
+
+	local builders = BuilderPointer()
+	local result = library.AAudio_createStreamBuilder(builders)
+	if result ~= RESULT_OK then return nil, "Failed to create the AAudio stream builder: " .. errorText(result, library) end
+	local builder = builders[0]
+	library.AAudioStreamBuilder_setDirection(builder, DIRECTION_INPUT)
+	library.AAudioStreamBuilder_setSharingMode(builder, SHARING_MODE_SHARED)
+	library.AAudioStreamBuilder_setFormat(builder, FORMAT_PCM_I16)
+	library.AAudioStreamBuilder_setChannelCount(builder, channels)
+	library.AAudioStreamBuilder_setSampleRate(builder, sampleRate)
+	library.AAudioStreamBuilder_setBufferCapacityInFrames(builder, math.floor(sampleRate * INPUT_LATENCY_SECONDS))
+	-- Android 8 does not have this function.
+	if isVoice then pcall(|| -> library.AAudioStreamBuilder_setInputPreset(builder, INPUT_PRESET_VOICE_COMMUNICATION)) end
+	local deviceId = tonumber(device)
+	if deviceId ~= nil then library.AAudioStreamBuilder_setDeviceId(builder, deviceId) end
+
+	local streams = StreamPointer()
+	result = library.AAudioStreamBuilder_openStream(builder, streams)
+	library.AAudioStreamBuilder_delete(builder)
+	if result ~= RESULT_OK then return nil, "Failed to open the microphone: " .. errorText(result, library) end
+
+	local handle = streams[0]
+	local rate, count = library.AAudioStream_getSampleRate(handle), library.AAudioStream_getChannelCount(handle)
+	if rate ~= sampleRate or count ~= channels then
+		library.AAudioStream_close(handle)
+		return nil, string.format("The microphone only records %d channels at %d Hz", count, rate)
+	end
+	result = library.AAudioStream_requestStart(handle)
+	if result ~= RESULT_OK then
+		library.AAudioStream_close(handle)
+		return nil, "Failed to start recording: " .. errorText(result, library)
+	end
+	return setmetatable({ handle = handle, library = library, sampleRate = sampleRate, channels = channels, broken = false }, Input)
+end
+
+---@param sampleRate number
+---@param channels number
+---@param device string? # An AAudio device id as text, or the default input
+---@param isVoice boolean?
+---@return treble.InputStream? stream
+---@return string? err
+function lib.openInput(sampleRate, channels, device, isVoice)
+	return lib.openInputWith(aaudio, sampleRate, channels, device, isVoice)
 end
 
 ---@param sampleRate number

@@ -117,7 +117,12 @@ Sound is lost if `read` comes too late. `recorder:isBroken()` is true once nothi
 example because the device was unplugged. Where a sound server like PipeWire is in between, it may go
 on with another device, or with silence.
 
-This works on Linux, Windows and macOS. Windows and macOS may be set to refuse programs the microphone:
+This works on Linux, Windows, macOS, Android and the web. With `isVoice = true`, Android and browsers take
+out what the program plays itself, for when somebody talks to it.
+
+An app on Android needs the permission `android.permission.RECORD_AUDIO`, and has to ask the user for it
+before. A browser asks by itself: nothing comes until the user has answered, and `isBroken()` is true if
+the answer was no. Windows and macOS may be set to refuse programs the microphone:
 macOS asks the user, and gives silence instead of an error until it is allowed. An app on macOS needs
 `NSMicrophoneUsageDescription` in its `Info.plist`.
 

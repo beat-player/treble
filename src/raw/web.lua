@@ -1,4 +1,4 @@
--- Output for the web. What is written goes straight to the audio thread of the browser, so a stream plays
+-- Sound for the web. What is written goes straight to the audio thread of the browser, so a stream plays
 -- on while Lua, or the whole page, is busy.
 --
 -- A browser keeps all sound back until the user has clicked or pressed a key: until then a stream fills
@@ -178,6 +178,7 @@ local close = web.define([==[(stream) => {
 
 ---@class treble.raw.web
 ---@field open fun(sampleRate: number, channels: number, device: string?): treble.OutputStream?, string?
+---@field openInput fun(sampleRate: number, channels: number, device: string?, isVoice: boolean?): treble.InputStream
 local output = {}
 
 ---@class treble.raw.web.Stream: treble.OutputStream
@@ -219,6 +220,141 @@ end
 
 function Stream:close()
 	close(self.stream)
+end
+
+-- Takes what the microphone hears, on the audio thread, and makes the wanted rate of it. Each new sample is the mean of
+-- those it stands for, so nothing above that rate comes back as a lower tone.
+local CAPTURE = [==[registerProcessor("treble-input", class extends AudioWorkletProcessor {
+	constructor(o) {
+		super();
+		const { rate, channels } = o.processorOptions;
+		this.step = sampleRate / rate; this.channels = channels; this.left = this.step;
+		this.sums = new Float64Array(channels); this.size = Math.ceil(rate / 50) * channels;
+		this.out = new Int16Array(this.size); this.at = 0; this.ended = false;
+		this.port.onmessage = (e) => { if (e.data) this.to = e.data; else this.ended = true; };
+	}
+	process([input]) {
+		if (!this.to || !input.length) return !this.ended;
+		const { sums, channels } = this;
+		for (let i = 0; i < input[0].length; i++) {
+			let part = 1;
+			while (part >= this.left) {
+				for (let c = 0; c < channels; c++) {
+					const x = (sums[c] + (input[c] ?? input[0])[i] * this.left) / this.step;
+					this.out[this.at++] = Math.max(-1, Math.min(1, x)) * 32767;
+					sums[c] = 0;
+				}
+				part -= this.left;
+				this.left = this.step;
+				if (this.at == this.size) {
+					this.to.postMessage(this.out, [this.out.buffer]);
+					this.out = new Int16Array(this.size); this.at = 0;
+				}
+			}
+			for (let c = 0; c < channels; c++) sums[c] += (input[c] ?? input[0])[i] * part;
+			this.left -= part;
+		}
+		return !this.ended;
+	}
+})]==]
+
+-- Only the page may ask for the microphone. The user answers at some time, or never.
+local INPUT = [==[(() => {
+	const streams = new Map();
+	const close = (id) => {
+		const stream = streams.get(id);
+		streams.delete(id);
+		stream?.node?.port.postMessage(null);
+		stream?.media?.getTracks().forEach((track) => track.stop());
+		stream?.context?.close().catch(() => {});
+	};
+	const open = async (signal, id, rate, channels, device, isVoice, port, capture) => {
+		const stream = {};
+		streams.set(id, stream);
+		signal.addEventListener("abort", () => close(id));
+		stream.media = await navigator.mediaDevices.getUserMedia({ audio: {
+			channelCount: channels, echoCancellation: isVoice, noiseSuppression: isVoice, autoGainControl: isVoice, ...(device ? { deviceId: device } : {})
+		} });
+		if (!streams.has(id)) { stream.media.getTracks().forEach((track) => track.stop()); return; }
+		const context = stream.context = new AudioContext();
+		await context.audioWorklet.addModule(URL.createObjectURL(new Blob([capture], { type: "text/javascript" })));
+		if (!streams.has(id)) return;
+		stream.node = new AudioWorkletNode(context, "treble-input", { numberOfOutputs: 0, processorOptions: { rate, channels } });
+		stream.node.port.postMessage(port, [port]);
+		context.createMediaStreamSource(stream.media).connect(stream.node);
+		for (const track of stream.media.getTracks()) track.onended = () => stream.end();
+		context.resume().catch(() => {});
+	};
+	return (signal, what, id, ...rest) => {
+		if (what == "close") return close(id);
+		const port = rest[4], { port1, port2 } = new MessageChannel();
+		// What comes from the audio thread passes through here, so that an error can come the same way.
+		const fail = (text) => { close(id); port.postMessage(text); };
+		port1.onmessage = (e) => port.postMessage(e.data, [e.data.buffer]);
+		rest[4] = port2;
+		open(signal, id, ...rest).then(() => { const stream = streams.get(id); if (stream) stream.end = () => fail("The microphone is gone"); },
+			(e) => fail(e.name == "NotAllowedError" ? "The browser was not allowed to use the microphone" : String(e.message ?? e)));
+	};
+})()]==]
+
+local openInput = web.define([==[(rate, channels, device, isVoice, input, capture) => {
+	const { port1, port2 } = new MessageChannel(), id = Math.random();
+	const stream = { id, input, channels, parts: [], at: 0, error: "" };
+	port1.onmessage = ({ data }) => {
+		if (typeof data == "string") { stream.error = data; return; }
+		stream.parts.push(data);
+		// Nobody reads: five seconds are enough.
+		if (stream.parts.length > 250) stream.parts.shift();
+	};
+	host.page(input, ["open", id, rate, channels, device, isVoice, port2, capture], [port2]);
+	return stream;
+}]==], { "int", "int", "string", "bool", "string", "string" }, "object")
+
+local readInput = web.define([==[(stream, samples, frames) => {
+	let done = 0;
+	const wanted = frames * stream.channels;
+	while (done < wanted && stream.parts.length) {
+		const part = stream.parts[0], count = Math.min(wanted - done, part.length - stream.at);
+		memory.i16.set(part.subarray(stream.at, stream.at + count), (samples >> 1) + done);
+		done += count;
+		stream.at += count;
+		if (stream.at == part.length) { stream.parts.shift(); stream.at = 0; }
+	}
+	return done / stream.channels;
+}]==], { "object", "pointer", "int" }, "int")
+
+local inputError = web.define("(stream) => stream.error", { "object" }, "string")
+local closeInput = web.define([==[(stream) => { host.page(stream.input, ["close", stream.id]); }]==], { "object" }, "void")
+
+---@class treble.raw.web.Input: treble.InputStream
+---@field private stream web.Object?
+local Input = {}
+Input.__index = Input
+
+---@param samples ffi.cdata*
+---@param frames number
+---@return number
+function Input:read(samples, frames)
+	return self.stream ~= nil and readInput(self.stream, samples, frames) or 0
+end
+
+--- Also if the user did not allow the microphone, which is only known some time after it was asked for.
+---@return boolean
+function Input:isBroken() return self.stream == nil or inputError(self.stream) ~= "" end
+
+function Input:close()
+	if self.stream ~= nil then closeInput(self.stream) end
+	self.stream = nil
+end
+
+---@param sampleRate number
+---@param channels number
+---@param device string?
+---@param isVoice boolean?
+---@return treble.InputStream
+function output.openInput(sampleRate, channels, device, isVoice)
+	local stream = openInput(sampleRate, channels, device or "", isVoice == true, INPUT, CAPTURE)
+	return setmetatable({ stream = stream, sampleRate = sampleRate, channels = channels }, Input)
 end
 
 ---@param sampleRate number

@@ -26,7 +26,7 @@
 --- The audio backend of the running platform.
 ---@class treble.raw
 ---@field open fun(sampleRate: number, channels: number, device: string?): treble.OutputStream?, string?
----@field openInput (fun(sampleRate: number, channels: number, device: string?): treble.InputStream?, string?)?
+---@field openInput (fun(sampleRate: number, channels: number, device: string?, isVoice: boolean?): treble.InputStream?, string?)?
 
 --- AAudio, where this is an Android app: Android reports itself as Linux, so what tells them apart
 --- is the backend being bundled -- only an Android build has it -- and the device having the

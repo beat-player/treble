@@ -9,6 +9,7 @@ local Samples = ffi.typeof("int16_t[?]")
 ---@field sampleRate number? # 48000 by default. The system converts, if the device has another one.
 ---@field channels number? # 1 by default
 ---@field device string? # What the system calls the device, or the default one
+---@field isVoice boolean? # Somebody talks to the program: phones and browsers then take out what the program plays itself
 
 ---@class treble.Recorder
 ---@field sampleRate number
@@ -29,7 +30,7 @@ function Recorder.new(options)
 		return nil, "Recording is not supported on this system yet"
 	end
 
-	local stream, err = backend.openInput(sampleRate, channels, options?.device)
+	local stream, err = backend.openInput(sampleRate, channels, options?.device, options?.isVoice)
 	if stream == nil then
 		return nil, err
 	end
