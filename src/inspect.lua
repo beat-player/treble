@@ -955,11 +955,12 @@ end
 --- them through it rather than through the mdat box. Tags and artwork live in
 --- moov, and moving that around does not move a single audio sample.
 ---@param file file*
+---@param skim boolean
 ---@return treble.audio.Inspect?
 ---@return string? err
-local function mp4Aac(file)
+local function mp4Aac(file, skim)
 	local reader = Mp4.fileReader(file, sizeOf(file), false)
-	local parsed, err = Mp4.parse(reader, { pictures = false })
+	local parsed, err = Mp4.parse(reader, { pictures = false, samples = not skim })
 	if parsed == nil then return nil, err end
 
 	local track = parsed.track
@@ -967,7 +968,7 @@ local function mp4Aac(file)
 
 	local samples = {}
 	for _, offset in ipairs(SAMPLE_OFFSETS) do
-		if offset < track.sampleBytes then
+		if not skim and offset < track.sampleBytes then
 			samples[#samples + 1] = Mp4.sampleRange(reader, track, offset, SAMPLE_BYTES)
 		end
 	end
@@ -982,7 +983,7 @@ local function mp4Aac(file)
 		hasPicture = parsed.hasPicture,
 	}
 
-	info.fingerprint = fingerprintOf("AAC", info.duration, samples)
+	if not skim then info.fingerprint = fingerprintOf("AAC", info.duration, samples) end
 
 	return info
 end
@@ -997,7 +998,8 @@ end
 --- the picture with `treble.audio.tags` when a view wants it.
 ---
 --- The fingerprint of an Ogg file takes a walk through its pages, which on slow storage is reading
---- the whole file. `skim` leaves that one out.
+--- the whole file, and that of an MP4 file takes its table of samples and three places in it. `skim`
+--- leaves those out.
 ---@param path string
 ---@param options { skim: boolean? }?
 ---@return treble.audio.Inspect? info
@@ -1037,7 +1039,7 @@ function inspect.inspect(path, options)
 				opusSamples(file, sizeOf(file)))
 		end
 	elseif magic:sub(5, 8) == "ftyp" then
-		result, resultErr = mp4Aac(file)
+		result, resultErr = mp4Aac(file, options ~= nil and options.skim == true)
 	end
 
 	file:close()

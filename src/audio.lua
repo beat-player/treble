@@ -15,14 +15,15 @@ local SNIFF_SIZE = 64
 ---@field isValid fun(content: string): boolean
 ---@field fromPath fun(path: string): treble.Source?, string?
 ---@field fromMemory fun(pointer: ffi.cdata*, size: number): treble.Source?, string?
+---@field tags (fun(path: string): treble.Tags?, string?)? # Where that takes less than opening the file
 
 ---@type treble.audio.Format[]
 local FORMATS = {
 	{ name = "WAV", isValid = Wav.isValid, fromPath = Wav.fromPath, fromMemory = Wav.fromMemory },
 	{ name = "FLAC", isValid = Flac.isValid, fromPath = Flac.fromPath, fromMemory = Flac.fromMemory },
 	{ name = "MP3", isValid = Mp3.isValid, fromPath = Mp3.fromPath, fromMemory = Mp3.fromMemory },
-	{ name = "Opus", isValid = Opus.isValid, fromPath = Opus.fromPath, fromMemory = Opus.fromMemory },
-	{ name = "AAC", isValid = Aac.isValid, fromPath = Aac.fromPath, fromMemory = Aac.fromMemory },
+	{ name = "Opus", isValid = Opus.isValid, fromPath = Opus.fromPath, fromMemory = Opus.fromMemory, tags = Opus.tags },
+	{ name = "AAC", isValid = Aac.isValid, fromPath = Aac.fromPath, fromMemory = Aac.fromMemory, tags = Aac.tags },
 }
 
 ---@param content string
@@ -41,11 +42,10 @@ end
 ---@field inspect fun(path: string, options: { skim: boolean? }?): treble.audio.Inspect?, string?
 local audio = {}
 
---- Opens a file as a source, picking the decoder from its first bytes.
 ---@param path string
----@return treble.Source? source
+---@return treble.audio.Format? format
 ---@return string? err
-function audio.fromPath(path)
+local function formatOf(path)
 	local file, openErr = io.open(path, "rb")
 	if not file then
 		return nil, "Failed to open audio file: " .. openErr
@@ -58,6 +58,17 @@ function audio.fromPath(path)
 	if format == nil then
 		return nil, "Unsupported audio format: " .. path
 	end
+
+	return format
+end
+
+--- Opens a file as a source, picking the decoder from its first bytes.
+---@param path string
+---@return treble.Source? source
+---@return string? err
+function audio.fromPath(path)
+	local format, err = formatOf(path)
+	if format == nil then return nil, err end
 
 	return format.fromPath(path)
 end
@@ -84,13 +95,20 @@ end
 ---@return treble.Tags? tags
 ---@return string? err
 function audio.tags(path)
-	local source, err = audio.fromPath(path)
-	if source == nil then
-		return nil, err
-	end
+	local format, err = formatOf(path)
+	if format == nil then return nil, err end
 
-	local tags = source.tags
-	source:close()
+	local tags
+	if format.tags ~= nil then
+		tags, err = format.tags(path)
+		if tags == nil and err ~= nil then return nil, err end
+	else
+		local source, openErr = format.fromPath(path)
+		if source == nil then return nil, openErr end
+
+		tags = source.tags
+		source:close()
+	end
 
 	if tags == nil then
 		return nil, "No tags in " .. path

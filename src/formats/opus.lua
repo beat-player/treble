@@ -15,6 +15,7 @@ ffi.cdef([[
 	} OpusTags;
 
 	OggOpusFile *op_open_file(const char *path, int *error);
+	OggOpusFile *op_test_file(const char *path, int *error);
 	OggOpusFile *op_open_memory(const unsigned char *data, size_t size, int *error);
 	int op_read(OggOpusFile *of, short *pcm, int buf_size, int *li);
 	int op_pcm_seek(OggOpusFile *of, long long pcm_offset);
@@ -53,10 +54,8 @@ local OpusSource = {}
 OpusSource.__index = OpusSource
 
 ---@param file ffi.cdata*
----@return treble.formats.OpusSource
-local function fromFile(file)
-	local total = tonumber(native.lib.op_pcm_total(file, -1))
-
+---@return treble.Tags
+local function tagsOf(file)
 	---@type string[]
 	local comments = {}
 	local vendor = nil
@@ -76,8 +75,16 @@ local function fromFile(file)
 		end
 	end
 
+	return Tags.fromVorbisComments(comments, vendor)
+end
+
+---@param file ffi.cdata*
+---@return treble.formats.OpusSource
+local function fromFile(file)
+	local total = tonumber(native.lib.op_pcm_total(file, -1))
+
 	return setmetatable({
-		tags = Tags.fromVorbisComments(comments, vendor),
+		tags = tagsOf(file),
 		file = file,
 		link = ffi.new("int[1]"),
 		channels = native.lib.op_channel_count(file, -1),
@@ -111,6 +118,22 @@ function OpusSource:close()
 end
 
 local Opus = {}
+
+--- Only reads the start of the file, where opening it goes to its end and back.
+---@param path string
+---@return treble.Tags? tags
+---@return string? err
+function Opus.tags(path)
+	local code = ffi.new("int[1]")
+	local file = native.lib.op_test_file(path, code)
+	if file == nil then
+		return nil, "Failed to open Opus file: " .. errorMessage(code[0])
+	end
+
+	local tags = tagsOf(file)
+	native.lib.op_free(file)
+	return tags
+end
 
 ---@param path string
 ---@return treble.formats.OpusSource? source

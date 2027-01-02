@@ -397,6 +397,19 @@ end
 
 local Aac = {}
 
+--- Leaves out where each sample is, which takes the longest and is only needed to play them.
+---@param path string
+---@return treble.Tags? tags
+---@return string? err
+function Aac.tags(path)
+	local reader, err = Mp4.openPath(path)
+	if reader == nil then return nil, err end
+
+	local file, parseErr = Mp4.parse(reader, { samples = false })
+	reader:close()
+	return file?.tags, parseErr
+end
+
 ---@param path string
 ---@return treble.formats.AacSource? source
 ---@return string? err

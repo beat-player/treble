@@ -264,6 +264,7 @@ local EXPORTED = {
 	"op_channel_count",
 	"op_free",
 	"op_open_file",
+	"op_test_file",
 	"op_open_memory",
 	"op_pcm_seek",
 	"op_pcm_total",

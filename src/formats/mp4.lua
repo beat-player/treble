@@ -853,8 +853,9 @@ end
 
 ---@param reader treble.formats.mp4.Reader
 ---@param trak treble.formats.mp4.Box
+---@param withSamples boolean # Where each sample is. There are thousands, and only playing needs them.
 ---@return treble.formats.mp4.Track?
-local function parseTrak(reader, trak)
+local function parseTrak(reader, trak, withSamples)
 	local handler = nil
 	local timescale = 0
 	local duration = 0
@@ -888,13 +889,13 @@ local function parseTrak(reader, trak)
 					elseif child.kind == "stts" then
 						stts = parseStts(reader, child)
 					elseif child.kind == "stsc" then
-						stsc = parseStsc(reader, child)
-					elseif child.kind == "stsz" then
+						stsc = withSamples and parseStsc(reader, child) or {}
+					elseif child.kind == "stsz" and withSamples then
 						stszConstant, stszCount, stszSizes = parseStsz(reader, child)
 					elseif child.kind == "stco" then
-						chunkOffsets = parseChunkOffsets(reader, child, false)
+						chunkOffsets = withSamples and parseChunkOffsets(reader, child, false) or {}
 					elseif child.kind == "co64" then
-						chunkOffsets = parseChunkOffsets(reader, child, true)
+						chunkOffsets = withSamples and parseChunkOffsets(reader, child, true) or {}
 					end
 				end
 			end
@@ -1190,7 +1191,7 @@ end
 
 --- Reads the movie header, the AAC track and the iTunes tags.
 ---@param reader treble.formats.mp4.Reader
----@param opts { pictures: boolean? }? # pictures defaults to true
+---@param opts { pictures: boolean?, samples: boolean? }? # Both default to true
 ---@return treble.formats.mp4.File? file
 ---@return string? err
 function Mp4.parse(reader, opts)
@@ -1227,7 +1228,7 @@ function Mp4.parse(reader, opts)
 		if box.kind == "mvhd" then
 			file.movieTimescale = parseMvhd(reader, box) or file.movieTimescale
 		elseif box.kind == "trak" then
-			local track = parseTrak(reader, box)
+			local track = parseTrak(reader, box, opts.samples ~= false)
 			if track ~= nil and track.handler == "soun" then
 				audioTracks[#audioTracks + 1] = track
 			end
