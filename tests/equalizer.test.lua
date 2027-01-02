@@ -211,3 +211,46 @@ test.it("keeps a preamp-only or pass-filter-only setting active on the player", 
 	})
 	test.truthy(player.equalizer ~= nil, "a zero-gain pass filter keeps the equalizer")
 end)
+
+--- The largest step from one sample to the next around where the shape changed.
+---@param samples ffi.cdata*
+---@param from number
+---@param to number
+---@return number
+local function steepest(samples, from, to)
+	local most = 0
+	for at = from, to do most = math.max(most, math.abs(samples[at] - samples[at - 1])) end
+	return most
+end
+
+test.it("goes on without a click when the bands or the preamp change", function()
+	local function bands(low, mid, preamp)
+		return { { frequency = 60, gain = low}, { frequency = 1000, gain = mid}, preamp = preamp}
+	end
+	local samples = sine(60, 48000, 8192)
+	local equalizer = Equalizer.new(bands(9, 0, 0))
+	equalizer:process(samples, 4150, 1, 48000)
+	local before = steepest(samples, 2000, 4149)
+
+	-- A band that did nothing begins to, which moves the others along.
+	equalizer:setBands(bands(8, -2, -1))
+	equalizer:process(samples + 4150, 4042, 1, 48000)
+	test.less(steepest(samples, 4150, 4400), before * 1.5, "the wave goes on where it was")
+end)
+
+test.it("starts over with another number of bands, another rate and after a reset", function()
+	local samples, same = sine(60, 48000, 2048), sine(60, 48000, 2048)
+	local equalizer = Equalizer.new({ { frequency = 60, gain = 9}})
+	equalizer:process(sine(300, 48000, 1000), 1000, 1, 48000)
+	equalizer:setBands({ { frequency = 60, gain = 6}, { frequency = 900, gain = 2}})
+	equalizer:process(samples, 2048, 1, 48000)
+	Equalizer.new({ { frequency = 60, gain = 6}, { frequency = 900, gain = 2}}):process(same, 2048, 1, 48000)
+	for at = 0, 2047 do test.equal(samples[at], same[at]) end
+
+	samples, same = sine(60, 48000, 2048), sine(60, 48000, 2048)
+	equalizer:setBands({ { frequency = 60, gain = 3}, { frequency = 900, gain = 2}})
+	equalizer:reset()
+	equalizer:process(samples, 2048, 1, 48000)
+	Equalizer.new({ { frequency = 60, gain = 3}, { frequency = 900, gain = 2}}):process(same, 2048, 1, 48000)
+	for at = 0, 2047 do test.equal(samples[at], same[at]) end
+end)

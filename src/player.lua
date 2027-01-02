@@ -1026,7 +1026,9 @@ function Player:setEqualizer(bands)
 			}
 		end
 
-	local equalizer = Equalizer.new(copy)
+	-- The one that is playing takes the new bands, so that the sound goes on through them.
+	local equalizer = self.equalizer
+	if equalizer ~= nil then equalizer:setBands(copy) else equalizer = Equalizer.new(copy) end
 	if equalizer:isFlat() then self.equalizer = nil else self.equalizer = equalizer end
 	return self
 end

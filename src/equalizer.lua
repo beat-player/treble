@@ -70,6 +70,9 @@ local TYPE_CODES = {
 ---@field sampleRate number?
 ---@field channels number?
 ---@field history ffi.cdata*? # double[channels * count * 4]: x1, x2, y1, y2 for each channel's band
+---@field order number[]? # Which of the bands each row of the coefficients is for
+---@field before { order: number[], history: ffi.cdata*, total: number, sampleRate: number, channels: number, gain: number }? # The shape that was heard last, until the next one is built
+---@field gainFrom number? # The preamp the next chunk starts with, on its way to preampGain
 ---@field scratch ffi.cdata*? # double[scratchSize]: a chunk while it goes through the bands
 ---@field scratchSize number
 local Equalizer = {}
@@ -103,9 +106,9 @@ local function number(value, fallback)
 	return value
 end
 
---- Replaces the bands and drops the history: a coefficient built for the old shape
---- cannot describe the new one, and carrying a stale ring through a preset change
---- makes the first chunk ring.
+--- Replaces the bands. Where there are as many as before, the sound goes on through the
+--- new ones from where the old ones had got to: a filter that starts over in the middle of
+--- a wave is heard as a click. Another number of bands is another shape, which starts anew.
 ---
 --- `bands.preamp` is the optional hash field, so a profile with a preamp and no
 --- bands still has something to do.
@@ -130,13 +133,17 @@ function Equalizer:setBands(bands)
 				end
 			end
 		end
+	local history, rate, channels = self.history, self.sampleRate, self.channels
+	if history ~= nil and rate ~= nil and channels ~= nil and self.order ~= nil then
+		self.before = { order = self.order, history = history, total = #self.bands, sampleRate = rate, channels = channels, gain = self.preampGain or 1 }
+	end
 	self.bands = clean
 	self.preamp = max(MIN_PREAMP, min(MAX_PREAMP, number(bands.preamp, 0)))
 	self.preampGain = nil
 	self.sampleRate = nil
 	self.channels = nil
 	self.coefficients = nil
-	self:reset()
+	self.history = nil
 end
 
 --- True when nothing about the equalizer would change a sample: every band flat
@@ -157,14 +164,16 @@ end
 function Equalizer:reset()
 	local history = self.history
 	if history ~= nil then ffi.fill(history, ffi.sizeof(history)) end
+	self.before, self.gainFrom = nil, nil
 end
 
 --- One row per band that changes something, already normalised by a0.
 ---@param bands treble.Equalizer.Band[]
 ---@param sampleRate number
 ---@return number[][]
+---@return number[] order # Which band each is for
 local function buildCoefficients(bands, sampleRate)
-	local made = {}
+	local made, order = {}, {}
 	local nyquist = sampleRate / 2
 
 	for at = 1, #bands do
@@ -225,10 +234,42 @@ local function buildCoefficients(bands, sampleRate)
 				end
 
 				made[#made + 1] = { b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0}
+				order[#made] = at
 			end
 		end
 
-	return made
+	return made, order
+end
+
+--- What the bands had heard and said last, for the ones that take over from them. What goes
+--- into a band is what came out of the one before it, and a band that does nothing gives
+--- what it gets, so that is known for those too that only begin to do something now.
+---@param before { order: number[], history: ffi.cdata*, total: number }
+---@param order number[]
+---@param history ffi.cdata*
+---@param channels number
+local function carry(before, order, history, channels)
+	local old, oldCount, count = before.history, #before.order, #order
+	if oldCount == 0 then return end
+	for channel = 0, channels - 1 do
+			local from = channel * oldCount * 4
+			local x1, x2 = old[from], old[from + 1]
+			local taken, made = 1, 1
+			for band = 1, before.total do
+					local y1, y2 = x1, x2
+					if before.order[taken] == band then
+						local h = from + (taken - 1) * 4
+						y1, y2 = old[h + 2], old[h + 3]
+						taken = taken + 1
+					end
+					if order[made] == band then
+						local h = (channel * count + made - 1) * 4
+						history[h], history[h + 1], history[h + 2], history[h + 3] = x1, x2, y1, y2
+						made = made + 1
+					end
+					x1, x2 = y1, y2
+				end
+		end
 end
 
 ---@param sampleRate number
@@ -242,7 +283,7 @@ function Equalizer:configure(sampleRate, channels)
 	self.sampleRate = sampleRate
 	self.channels = channels
 	self.preampGain = 10 ^ (self.preamp / 20)
-	local made = buildCoefficients(self.bands, sampleRate)
+	local made, order = buildCoefficients(self.bands, sampleRate)
 	local count = #made
 	local coefficients = ffi.new("double[?]", max(1, count * 5))
 	for band = 1, count do
@@ -250,8 +291,16 @@ function Equalizer:configure(sampleRate, channels)
 		end
 	self.coefficients = coefficients
 	self.count = count
-	-- A new array is a zeroed one: the history starts over with the shape.
-	self.history = ffi.new("double[?]", max(1, channels * count * 4))
+	self.order = order
+	-- A new array is a zeroed one: another file or another shape starts over.
+	local history = ffi.new("double[?]", max(1, channels * count * 4))
+	self.history = history
+	local before = self.before
+	self.before, self.gainFrom = nil, nil
+	if before ~= nil and before.sampleRate == sampleRate and before.channels == channels and before.total == #self.bands then
+		carry(before, order, history, channels)
+		if before.gain ~= self.preampGain then self.gainFrom = before.gain end
+	end
 end
 
 --- Applies the bands in place. The caller's samples stay int16 so the volume stage,
@@ -271,7 +320,8 @@ function Equalizer:process(samples, frames, channels, sampleRate)
 	self:configure(sampleRate, channels)
 	local count = self.count
 	local preamp = self.preampGain or 1
-	if count == 0 and preamp == 1 then return end
+	local gainFrom = self.gainFrom
+	if count == 0 and preamp == 1 and gainFrom == nil then return end
 
 	local total = frames * channels
 	if self.scratchSize < total then
@@ -279,7 +329,12 @@ function Equalizer:process(samples, frames, channels, sampleRate)
 		self.scratchSize = total
 	end
 	local scratch = assert(self.scratch)
-	if preamp == 1 then
+	if gainFrom ~= nil then
+		-- From one preamp to the other over this chunk, rather than at once.
+		self.gainFrom = nil
+		local step = (preamp - gainFrom) / total
+		for at = 0, total - 1 do scratch[at] = samples[at] * (gainFrom + step * at) end
+	elseif preamp == 1 then
 		for at = 0, total - 1 do scratch[at] = samples[at] end
 	else
 		for at = 0, total - 1 do scratch[at] = samples[at] * preamp end
